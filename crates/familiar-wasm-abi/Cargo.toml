@@ -1,0 +1,11 @@
+[package]
+name = "familiar-wasm-abi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Universal no_std WASM/Native DSP processor ABI and panel capability manifest contract for Familiar and Studio."
+
+[dependencies]
