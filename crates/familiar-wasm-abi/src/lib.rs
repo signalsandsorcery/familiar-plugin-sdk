@@ -78,6 +78,76 @@ pub trait FamiliarProcessor {
     fn process(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]], frames: usize);
 }
 
+/// Validates `proc.info()` against `host_abi` (must equal [`FAMILIAR_ABI_V1`]) and processes one block.
+pub fn validate_and_process<P: FamiliarProcessor>(
+    proc: &mut P,
+    host_abi: u32,
+    inputs: &[&[f32]],
+    outputs: &mut [&mut [f32]],
+    frames: usize,
+) -> Result<(), AbiError> {
+    let info = proc.info();
+    if info.abi_version != host_abi {
+        return Err(AbiError::UnsupportedAbiVersion {
+            found: info.abi_version,
+            expected: host_abi,
+        });
+    }
+    check_abi_version(info)?;
+    proc.process(inputs, outputs, frames);
+    Ok(())
+}
+
+/// Portable stereo gain processor implementing [`FamiliarProcessor`] for `AudioWorklet` / `leyline`.
+#[derive(Clone, Copy, Debug)]
+pub struct GainProcessor {
+    gain: f32,
+}
+
+impl Default for GainProcessor {
+    fn default() -> Self {
+        Self { gain: 1.0 }
+    }
+}
+
+impl FamiliarProcessor for GainProcessor {
+    fn info(&self) -> ProcessorInfo {
+        ProcessorInfo {
+            abi_version: FAMILIAR_ABI_V1,
+            audio_inputs: 2,
+            audio_outputs: 2,
+            latency_samples: 0,
+            param_count: 1,
+        }
+    }
+
+    fn params(&self) -> &[ParamDescriptor] {
+        &[ParamDescriptor {
+            id: 0,
+            min: 0.0,
+            max: 2.0,
+            default: 1.0,
+        }]
+    }
+
+    fn prepare(&mut self, _sample_rate: u32, _max_frames: usize) {}
+
+    fn set_param(&mut self, id: u32, value: f32) {
+        if id == 0 {
+            self.gain = value.clamp(0.0, 2.0);
+        }
+    }
+
+    fn process(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]], frames: usize) {
+        for (inp, out) in inputs.iter().zip(outputs.iter_mut()) {
+            let n = frames.min(inp.len()).min(out.len());
+            for i in 0..n {
+                out[i] = inp[i] * self.gain;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
