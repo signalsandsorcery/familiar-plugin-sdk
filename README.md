@@ -8,9 +8,11 @@ Familiar is the component that lets developers extend an engine with their own p
 and is part of **Signals & Sorcery**, an ecosystem of Rust audio components for building high-performance audio
 applications and DAWs.
 
-**Status: Planned: no code yet. This repository holds the design.**
+**Status: Early implementation.** The workspace contains the WASM/native processor ABI and panel authorization crates. The examples below describe the intended extension APIs.
 
 **Documentation:** [signalsandsorcery.com/components/familiar-plugin-sdk](https://signalsandsorcery.com/components/familiar-plugin-sdk/) · [all twelve components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
+
+[Design and examples](#how-it-will-be-used) · [Check the workspace](#check-the-workspace) · [Grimoire](https://github.com/signalsandsorcery/grimoire-daw-engine) · [Studio](https://github.com/signalsandsorcery/studio)
 
 ## What it does
 
@@ -18,10 +20,10 @@ An engine becomes a platform when other people can add to it without forking it.
 additions. It covers two kinds:
 
 - **Processors**: custom audio and MIDI nodes that run inside the engine's graph, written in Rust against
-  [Leyline](https://github.com/shiehn/leyline-audio-graph)'s `Node` trait, with parameters, state and latency
+  [Leyline](https://github.com/signalsandsorcery/leyline-audio-graph)'s `Node` trait, with parameters, state and latency
   declared up front.
 - **Panels**: user interface extensions that sit beside the engine, read its state and change it through
-  [Grimoire](https://github.com/shiehn/grimoire-daw-engine)'s protocol. A panel might be a drum editor, a sample
+  [Grimoire](https://github.com/signalsandsorcery/grimoire-daw-engine)'s protocol. A panel might be a drum editor, a sample
   browser, a mixing assistant or a controller mapping page.
 
 For both, Familiar provides:
@@ -31,7 +33,7 @@ For both, Familiar provides:
 - **A host contract**: the calls an extension may make, with the engine checking every one. An extension never sees
   more than its manifest asked for.
 - **Storage**: a namespaced place for the extension's own data inside a project, using
-  [Tapestry](https://github.com/shiehn/tapestry-session-model)'s app data, so it is saved, versioned and undoable with
+  [Tapestry](https://github.com/signalsandsorcery/tapestry-session-model)'s app data, so it is saved, versioned and undoable with
   everything else.
 - **Testing tools**: a fake engine that answers the host contract, so an extension can be tested with no audio
   hardware and no running engine.
@@ -79,13 +81,12 @@ export default definePanel({
 - **Versioned contracts.** The host contract and the manifest have versions, and an engine refuses an extension it
   can't serve, with a reason.
 - **No global state.** An extension gets a context object; it never reaches for globals.
-- **Platforms.** Processors build wherever Rust and the engine build (macOS, Windows, Linux). Panels are web
-  technology and run wherever the user interface does; running processors in WebAssembly is a later exploration.
+- **Platforms.** Processors target the platforms supported by the Rust engine. Panels are web UI extensions.
 
 ## How it fits
 
 Familiar is in the "extend and display" row of Signals & Sorcery, beside
-[Glyphwork](https://github.com/shiehn/glyphwork-audio-ui). It builds on Grimoire's protocol for panels and on
+[Glyphwork](https://github.com/signalsandsorcery/glyphwork-audio-ui). It builds on Grimoire's protocol for panels and on
 Leyline's `Node` trait for processors, and panels can use Glyphwork's widgets.
 
 What Familiar deliberately doesn't do:
@@ -102,20 +103,20 @@ make a complete engine for audio applications and DAWs. Components meet at small
 data types, a wire protocol and documented file formats), never at each other's internals, so any one of them can be
 replaced by another crate or by your own code.
 
-| Component | Repository | Role | Status |
-|---|---|---|---|
-| [Runecraft](https://signalsandsorcery.com/components/runecraft-audio-core/) | [runecraft-audio-core](https://github.com/shiehn/runecraft-audio-core) | Shared contracts, realtime safety, process isolation and realtime-safe logging: the floor every other component stands on | Available (0.4, macOS) |
-| [Orrery](https://signalsandsorcery.com/components/orrery-musical-time/) | [orrery-musical-time](https://github.com/shiehn/orrery-musical-time) | Tempo and meter, transports, bar, beat and sample maths, timed MIDI | Available (0.4, macOS) |
-| [Summoner](https://signalsandsorcery.com/components/summoner-plugin-host/) | [summoner-plugin-host](https://github.com/shiehn/summoner-plugin-host) | Out-of-process VST3 and Audio Unit plugin hosting with crash isolation | Available (0.4, macOS) |
-| [Aethergate](https://signalsandsorcery.com/components/aethergate-audio-platform/) | [aethergate-audio-platform](https://github.com/shiehn/aethergate-audio-platform) | Audio devices (cpal, CoreAudio, a fake device for tests) and shared-memory meters | Planned |
-| [Leyline](https://signalsandsorcery.com/components/leyline-audio-graph/) | [leyline-audio-graph](https://github.com/shiehn/leyline-audio-graph) | A realtime audio graph with delay compensation, and a compiler from an edit model to a graph | Planned |
-| [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/shiehn/cantrips-audio-dsp) | Built-in mixer DSP: sampler, fader, pan, meters, compressor | Planned |
-| [Scriptorium](https://signalsandsorcery.com/components/scriptorium-audio-media/) | [scriptorium-audio-media](https://github.com/shiehn/scriptorium-audio-media) | Decode and encode, a sample store, streaming voices, crash-safe recording | Planned |
-| [Tapestry](https://signalsandsorcery.com/components/tapestry-session-model/) | [tapestry-session-model](https://github.com/shiehn/tapestry-session-model) | Tracks, clips, lanes and scenes; edits with undo; a crash-safe project store | Planned |
-| [Procession](https://signalsandsorcery.com/components/procession-timeline-engine/) | [procession-timeline-engine](https://github.com/shiehn/procession-timeline-engine) | What plays in each block: regions, notes, automation, launches | Planned |
-| [Grimoire](https://signalsandsorcery.com/components/grimoire-daw-engine/) | [grimoire-daw-engine](https://github.com/shiehn/grimoire-daw-engine) | The assembled engine and its headless JSON-RPC protocol | Planned |
-| [Familiar](https://signalsandsorcery.com/components/familiar-plugin-sdk/) | [familiar-plugin-sdk](https://github.com/shiehn/familiar-plugin-sdk) | An SDK for plugins and panels that extend a Signals & Sorcery engine | Planned |
-| [Glyphwork](https://signalsandsorcery.com/components/glyphwork-audio-ui/) | [glyphwork-audio-ui](https://github.com/shiehn/glyphwork-audio-ui) | Audio UI widgets: meters, knobs, faders, waveforms | Planned |
+| Component | Repository | Role |
+|---|---|---|
+| [Runecraft](https://signalsandsorcery.com/components/runecraft-audio-core/) | [runecraft-audio-core](https://github.com/signalsandsorcery/runecraft-audio-core) | Shared contracts, realtime safety, process isolation and realtime-safe logging: the floor every other component stands on |
+| [Orrery](https://signalsandsorcery.com/components/orrery-musical-time/) | [orrery-musical-time](https://github.com/signalsandsorcery/orrery-musical-time) | Tempo and meter, transports, bar, beat and sample maths, timed MIDI |
+| [Summoner](https://signalsandsorcery.com/components/summoner-plugin-host/) | [summoner-plugin-host](https://github.com/signalsandsorcery/summoner-plugin-host) | Out-of-process VST3 and Audio Unit plugin hosting with crash isolation |
+| [Aethergate](https://signalsandsorcery.com/components/aethergate-audio-platform/) | [aethergate-audio-platform](https://github.com/signalsandsorcery/aethergate-audio-platform) | Audio devices (cpal, CoreAudio, a fake device for tests) and shared-memory meters |
+| [Leyline](https://signalsandsorcery.com/components/leyline-audio-graph/) | [leyline-audio-graph](https://github.com/signalsandsorcery/leyline-audio-graph) | A realtime audio graph with delay compensation, and a compiler from an edit model to a graph |
+| [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/signalsandsorcery/cantrips-audio-dsp) | Built-in mixer DSP: sampler, fader, pan, meters, compressor |
+| [Scriptorium](https://signalsandsorcery.com/components/scriptorium-audio-media/) | [scriptorium-audio-media](https://github.com/signalsandsorcery/scriptorium-audio-media) | Decode and encode, a sample store, streaming voices, crash-safe recording |
+| [Tapestry](https://signalsandsorcery.com/components/tapestry-session-model/) | [tapestry-session-model](https://github.com/signalsandsorcery/tapestry-session-model) | Tracks, clips, lanes and scenes; edits with undo; a crash-safe project store |
+| [Procession](https://signalsandsorcery.com/components/procession-timeline-engine/) | [procession-timeline-engine](https://github.com/signalsandsorcery/procession-timeline-engine) | What plays in each block: regions, notes, automation, launches |
+| [Grimoire](https://signalsandsorcery.com/components/grimoire-daw-engine/) | [grimoire-daw-engine](https://github.com/signalsandsorcery/grimoire-daw-engine) | The assembled engine and its headless JSON-RPC protocol |
+| [Familiar](https://signalsandsorcery.com/components/familiar-plugin-sdk/) | [familiar-plugin-sdk](https://github.com/signalsandsorcery/familiar-plugin-sdk) | An SDK for plugins and panels that extend a Signals & Sorcery engine |
+| [Glyphwork](https://signalsandsorcery.com/components/glyphwork-audio-ui/) | [glyphwork-audio-ui](https://github.com/signalsandsorcery/glyphwork-audio-ui) | Audio UI widgets: meters, knobs, faders, waveforms |
 
 Dependencies point down, never up. A component may depend on components in the rows below it, never on one above
 it, and most need far less than everything below them.
@@ -127,6 +128,14 @@ Musical structure    Tapestry, Procession
 Signal flow          Leyline
 Sound and devices    Cantrips, Scriptorium, Aethergate, Summoner
 The floor            Runecraft, Orrery
+```
+
+## Check the workspace
+
+The repository pins Rust 1.99.1. From the repository root, check the two workspace crates with the tracked lockfile.
+
+```sh
+cargo test --locked --workspace
 ```
 
 ## Licence
