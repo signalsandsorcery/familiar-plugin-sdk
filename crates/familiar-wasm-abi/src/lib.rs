@@ -72,7 +72,8 @@ pub trait FamiliarProcessor {
     fn params(&self) -> &[ParamDescriptor];
     /// Called off the audio thread before processing starts.
     fn prepare(&mut self, sample_rate: u32, max_frames: usize);
-    /// Sets a parameter value (audio-thread safe, no allocation).
+    /// Sets a parameter value (audio-thread safe, no allocation). A value that is not finite is ignored: one bad
+    /// automation point must not silence a processor for good.
     fn set_param(&mut self, id: u32, value: f32);
     /// Processes one planar block (`inputs[ch][..frames]` -> `outputs[ch][..frames]`).
     fn process(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]], frames: usize);
@@ -133,17 +134,21 @@ impl FamiliarProcessor for GainProcessor {
     fn prepare(&mut self, _sample_rate: u32, _max_frames: usize) {}
 
     fn set_param(&mut self, id: u32, value: f32) {
-        if id == 0 {
+        if id == 0 && value.is_finite() {
             self.gain = value.clamp(0.0, 2.0);
         }
     }
 
     fn process(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]], frames: usize) {
-        for (inp, out) in inputs.iter().zip(outputs.iter_mut()) {
-            let n = frames.min(inp.len()).min(out.len());
-            for i in 0..n {
-                out[i] = inp[i] * self.gain;
+        for (ch, out) in outputs.iter_mut().enumerate() {
+            let frames = frames.min(out.len());
+            let inp = inputs.get(ch).copied().unwrap_or_default();
+            let n = frames.min(inp.len());
+            for (o, i) in out[..n].iter_mut().zip(inp) {
+                *o = i * self.gain;
             }
+            // What no input feeds is silent, never what the buffer held before.
+            out[n..frames].fill(0.0);
         }
     }
 }
@@ -152,66 +157,133 @@ impl FamiliarProcessor for GainProcessor {
 mod tests {
     use super::*;
 
-    struct GainNode {
-        gain: f32,
-    }
-
-    impl FamiliarProcessor for GainNode {
-        fn info(&self) -> ProcessorInfo {
-            ProcessorInfo {
-                abi_version: FAMILIAR_ABI_V1,
-                audio_inputs: 2,
-                audio_outputs: 2,
-                latency_samples: 0,
-                param_count: 1,
-            }
-        }
-        fn params(&self) -> &[ParamDescriptor] {
-            &[ParamDescriptor {
-                id: 0,
-                min: 0.0,
-                max: 2.0,
-                default: 1.0,
-            }]
-        }
-        fn prepare(&mut self, _sample_rate: u32, _max_frames: usize) {}
-        fn set_param(&mut self, id: u32, value: f32) {
-            if id == 0 {
-                self.gain = value.clamp(0.0, 2.0);
-            }
-        }
-        fn process(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]], frames: usize) {
-            for (inp, out) in inputs.iter().zip(outputs.iter_mut()) {
-                for i in 0..frames {
-                    out[i] = inp[i] * self.gain;
-                }
-            }
-        }
+    /// One stereo block of `frames` ones and minus ones through `node`; the outputs held 9.0 before.
+    fn block(node: &mut GainProcessor, frames: usize) -> ([f32; 4], [f32; 4]) {
+        let (l, r) = ([1.0f32; 4], [-1.0f32; 4]);
+        let (mut out_l, mut out_r) = ([9.0f32; 4], [9.0f32; 4]);
+        node.process(&[&l, &r], &mut [&mut out_l, &mut out_r], frames);
+        (out_l, out_r)
     }
 
     #[test]
-    fn validates_abi_version_and_processes_planar_block() {
-        let mut node = GainNode { gain: 1.0 };
-        assert!(check_abi_version(node.info()).is_ok());
+    fn another_abi_version_is_refused_with_both_versions() {
+        let info = GainProcessor::default().info();
+        assert_eq!(check_abi_version(info), Ok(()));
+        let old = ProcessorInfo {
+            abi_version: 0x4641_4D99,
+            ..info
+        };
         assert_eq!(
-            check_abi_version(ProcessorInfo {
-                abi_version: 0x4641_4D99,
-                ..node.info()
-            }),
+            check_abi_version(old),
             Err(AbiError::UnsupportedAbiVersion {
                 found: 0x4641_4D99,
                 expected: FAMILIAR_ABI_V1
             })
         );
+    }
 
+    /// A processor that says another version, and counts the blocks it was given.
+    struct Other {
+        version: u32,
+        blocks: usize,
+    }
+
+    impl FamiliarProcessor for Other {
+        fn info(&self) -> ProcessorInfo {
+            ProcessorInfo {
+                abi_version: self.version,
+                audio_inputs: 0,
+                audio_outputs: 0,
+                latency_samples: 0,
+                param_count: 0,
+            }
+        }
+        fn params(&self) -> &[ParamDescriptor] {
+            &[]
+        }
+        fn prepare(&mut self, _: u32, _: usize) {}
+        fn set_param(&mut self, _: u32, _: f32) {}
+        fn process(&mut self, _: &[&[f32]], _: &mut [&mut [f32]], _: usize) {
+            self.blocks += 1;
+        }
+    }
+
+    #[test]
+    fn a_refused_processor_never_gets_a_block() {
+        let next = FAMILIAR_ABI_V1 + 1;
+        for (version, host, runs) in [
+            (FAMILIAR_ABI_V1, FAMILIAR_ABI_V1, true),
+            (next, FAMILIAR_ABI_V1, false),
+            (FAMILIAR_ABI_V1, next, false),
+            // Both sides agree on a version this crate does not know.
+            (next, next, false),
+        ] {
+            let mut p = Other { version, blocks: 0 };
+            let done = validate_and_process(&mut p, host, &[], &mut [], 0);
+            assert_eq!(done.is_ok(), runs, "{version:x} on {host:x}");
+            assert_eq!(p.blocks, usize::from(runs), "{version:x} on {host:x}");
+        }
+    }
+
+    #[test]
+    fn the_gain_scales_each_channel_and_keeps_its_range() {
+        let mut node = GainProcessor::default();
         node.prepare(48_000, 128);
+        assert_eq!(block(&mut node, 4), ([1.0; 4], [-1.0; 4]), "1 at first");
+        for (set, heard) in [(0.5, 0.5), (0.0, 0.0), (5.0, 2.0), (-1.0, 0.0)] {
+            node.set_param(0, set);
+            assert_eq!(block(&mut node, 4), ([heard; 4], [-heard; 4]), "{set}");
+        }
+        node.set_param(0, 0.25);
+        node.set_param(1, 2.0);
+        assert_eq!(
+            block(&mut node, 4).0,
+            [0.25; 4],
+            "an unknown id changes nothing"
+        );
+    }
+
+    #[test]
+    fn a_value_that_is_no_number_changes_nothing() {
+        let mut node = GainProcessor::default();
         node.set_param(0, 0.5);
-        let in_l = [1.0f32; 4];
-        let in_r = [-0.5f32; 4];
-        let mut out_l = [0.0f32; 4];
-        let mut out_r = [0.0f32; 4];
-        node.process(&[&in_l, &in_r], &mut [&mut out_l, &mut out_r], 4);
-        assert_eq!(out_l, [0.5; 4]);
-        assert_eq!(out_r, [-0.25; 4]);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            node.set_param(0, bad);
+            assert_eq!(block(&mut node, 4), ([0.5; 4], [-0.5; 4]), "{bad}");
+        }
+    }
+
+    #[test]
+    fn what_no_input_feeds_is_silent_and_what_was_not_asked_for_is_left() {
+        let mut node = GainProcessor::default();
+        assert_eq!(block(&mut node, 2).0, [1.0, 1.0, 9.0, 9.0], "2 of 4 frames");
+        let short = [1.0f32; 2];
+        let (mut a, mut b) = ([9.0f32; 4], [9.0f32; 4]);
+        node.process(&[&short], &mut [&mut a, &mut b], 4);
+        assert_eq!(a, [1.0, 1.0, 0.0, 0.0], "a short input");
+        assert_eq!(b, [0.0; 4], "an output without an input");
+        node.process(&[&short], &mut [&mut a], 1_000);
+        assert_eq!(
+            a,
+            [1.0, 1.0, 0.0, 0.0],
+            "more frames than there is room for"
+        );
+    }
+
+    #[test]
+    fn the_descriptors_match_what_the_processor_says_and_does() {
+        let mut node = GainProcessor::default();
+        let params = *node.params().first().expect("one parameter");
+        assert_eq!(node.info().param_count as usize, node.params().len());
+        assert!(params.min <= params.default && params.default <= params.max);
+        let before = block(&mut node, 4);
+        node.set_param(params.id, params.default);
+        assert_eq!(
+            block(&mut node, 4),
+            before,
+            "the default is what it starts at"
+        );
+        node.set_param(params.id, params.max);
+        assert_eq!(block(&mut node, 4).0, [params.max; 4]);
     }
 }

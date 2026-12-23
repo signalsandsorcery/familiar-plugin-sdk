@@ -64,4 +64,59 @@ mod tests {
             Err(AuthorityError::EventDenied("event.secret"))
         );
     }
+
+    const CAPS: PanelCapabilities<'static> = PanelCapabilities {
+        methods: &["track.list", "both"],
+        events: &["event.transport", "both"],
+    };
+
+    #[test]
+    fn a_name_must_match_whole_and_exactly() {
+        for near in [
+            "",
+            "track",
+            "track.",
+            "track.lis",
+            "track.list ",
+            " track.list",
+            "track.list.all",
+            "Track.List",
+            "track.list\0",
+            "*",
+            "track.*",
+        ] {
+            assert_eq!(
+                CAPS.check_method(near),
+                Err(AuthorityError::MethodDenied(near))
+            );
+            assert_eq!(
+                CAPS.check_event(near),
+                Err(AuthorityError::EventDenied(near))
+            );
+        }
+    }
+
+    #[test]
+    fn a_method_allows_no_event_and_an_event_no_method() {
+        assert!(CAPS.check_event("track.list").is_err());
+        assert!(CAPS.check_method("event.transport").is_err());
+        assert!(CAPS.check_event("event.transport").is_ok());
+        assert!(CAPS.check_method("both").is_ok() && CAPS.check_event("both").is_ok());
+    }
+
+    #[test]
+    fn an_empty_manifest_allows_nothing_and_a_star_is_only_a_name() {
+        let none = PanelCapabilities {
+            methods: &[],
+            events: &[],
+        };
+        assert!(none.check_method("track.list").is_err());
+        assert!(none.check_event("").is_err());
+        let star = PanelCapabilities {
+            methods: &["*"],
+            events: &["*"],
+        };
+        assert!(star.check_method("track.list").is_err());
+        assert!(star.check_event("event.transport").is_err());
+    }
 }
