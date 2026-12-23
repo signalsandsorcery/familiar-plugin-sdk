@@ -2,22 +2,22 @@
 
 # Familiar
 
-**An SDK for building plugins and panels that run in a Signals & Sorcery engine.**
+**The start of an SDK for extending a Signals & Sorcery engine: a processor ABI and panel permission checks today.**
 
-Familiar is the component that lets developers extend an engine with their own processors and user interface panels. It is part of
+Familiar is the component that will let developers extend an engine with their own processors and user interface panels. It is part of
 [Signals & Sorcery](https://signalsandsorcery.com/), a platform for creating and playing interactive music, and one of the open-source audio
 components its apps are built from. It works on its own in your application.
 
-**Status: Early implementation.** The workspace contains the WASM/native processor ABI and panel authorization crates. The examples below describe the intended extension APIs.
+**Status: Early implementation.** The workspace contains the WASM/native processor ABI and panel authorization crates. The rest of this page says what is planned.
 
 **Documentation:** [signalsandsorcery.com/components/familiar-plugin-sdk](https://signalsandsorcery.com/components/familiar-plugin-sdk/) · [all components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
-[Design and examples](#how-it-will-be-used) · [Check the workspace](#check-the-workspace) · [Grimoire](https://github.com/signalsandsorcery/grimoire-daw-engine) · [Studio](https://github.com/signalsandsorcery/studio)
+[What exists today](#what-exists-today) · [Check the workspace](#check-the-workspace) · [Grimoire](https://github.com/signalsandsorcery/grimoire-daw-engine) · [Studio](https://github.com/signalsandsorcery/studio)
 
 ## What it does
 
 An engine becomes a platform when other people can add to it without forking it. Familiar is the contract for those
-additions. It covers two kinds:
+additions. It will cover two kinds:
 
 - **Processors**: custom audio and MIDI nodes that run inside the engine's graph, written in Rust against
   [Leyline](https://github.com/signalsandsorcery/leyline-audio-graph)'s `Node` trait, with parameters, state and latency
@@ -26,7 +26,7 @@ additions. It covers two kinds:
   [Grimoire](https://github.com/signalsandsorcery/grimoire-daw-engine)'s protocol. A panel might be a drum editor, a sample
   browser, a mixing assistant or a controller mapping page.
 
-For both, Familiar provides:
+For both, these parts are planned:
 
 - **A manifest**: name, version, what the extension needs (methods, events, storage), and which engine protocol
   versions it supports.
@@ -39,37 +39,15 @@ For both, Familiar provides:
   hardware and no running engine.
 - **Templates and examples**, including a headless panel driven entirely from a script.
 
-## How it will be used
+## What exists today
 
-A processor:
+- **[`familiar-wasm-abi`](crates/familiar-wasm-abi/src/lib.rs):** a versioned interface for audio processors, native or
+  WebAssembly. A processor implements `FamiliarProcessor` and describes its parameters with `ParamDescriptor`;
+  `check_abi_version` refuses a processor built for another version.
+- **[`familiar-panel-auth`](crates/familiar-panel-auth/src/lib.rs):** permission checks for panels. `PanelCapabilities` lists
+  the methods and events a panel may use, and refuses the rest.
 
-```rust
-// Illustrative sketch: planned, not final.
-use familiar::{processor, Params, Node, ProcessIo, BlockCtx};
-
-#[processor(name = "Bit Crusher", id = "example.bitcrusher")]
-struct BitCrusher { #[param(range = 1.0..=16.0, default = 8.0)] bits: f32 }
-
-impl Node for BitCrusher {
-    fn process(&mut self, io: &mut ProcessIo<'_>, _ctx: &BlockCtx) { /* audio thread rules apply */ }
-}
-```
-
-A panel, in TypeScript against the protocol client:
-
-```ts
-// Illustrative sketch: planned, not final.
-import { definePanel } from "familiar";
-
-export default definePanel({
-  id: "example.track-colours",
-  needs: { methods: ["track.list", "intent.apply"], events: ["event.trackChanged"] },
-  async activate(host) {
-    const tracks = await host.call("track.list");
-    await host.call("intent.apply", { name: "app.setColour", params: { track: tracks[0].id, colour: "#7a5cff" } });
-  },
-});
-```
+There is no TypeScript package yet. The panel API is planned.
 
 ## Design principles
 
@@ -113,15 +91,15 @@ replaced by another crate or by your own code.
 | [Runecraft](https://signalsandsorcery.com/components/runecraft-audio-core/) | [runecraft-audio-core](https://github.com/signalsandsorcery/runecraft-audio-core) | Shared contracts, realtime safety, process isolation and realtime-safe logging: the floor every other component stands on |
 | [Orrery](https://signalsandsorcery.com/components/orrery-musical-time/) | [orrery-musical-time](https://github.com/signalsandsorcery/orrery-musical-time) | Tempo and meter, transports, bar, beat and sample maths, timed MIDI |
 | [Summoner](https://signalsandsorcery.com/components/summoner-plugin-host/) | [summoner-plugin-host](https://github.com/signalsandsorcery/summoner-plugin-host) | Out-of-process VST3 and Audio Unit plugin hosting with crash isolation |
-| [Aethergate](https://signalsandsorcery.com/components/aethergate-audio-platform/) | [aethergate-audio-platform](https://github.com/signalsandsorcery/aethergate-audio-platform) | Audio devices (cpal, CoreAudio, a fake device for tests) and shared-memory meters |
-| [Leyline](https://signalsandsorcery.com/components/leyline-audio-graph/) | [leyline-audio-graph](https://github.com/signalsandsorcery/leyline-audio-graph) | A realtime audio graph with delay compensation, and a compiler from an edit model to a graph |
-| [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/signalsandsorcery/cantrips-audio-dsp) | Built-in mixer DSP: sampler, fader, pan, meters, compressor |
+| [Aethergate](https://signalsandsorcery.com/components/aethergate-audio-platform/) | [aethergate-audio-platform](https://github.com/signalsandsorcery/aethergate-audio-platform) | Audio devices: CoreAudio, cpal, WASAPI and simulated devices (shared-memory meters planned) |
+| [Leyline](https://signalsandsorcery.com/components/leyline-audio-graph/) | [leyline-audio-graph](https://github.com/signalsandsorcery/leyline-audio-graph) | A realtime audio graph with delay compensation and frame-timed events |
+| [Cantrips](https://signalsandsorcery.com/components/cantrips-audio-dsp/) | [cantrips-audio-dsp](https://github.com/signalsandsorcery/cantrips-audio-dsp) | Mixer DSP: sampler, gain, pan, meters, compressor, limiter |
 | [Scriptorium](https://signalsandsorcery.com/components/scriptorium-audio-media/) | [scriptorium-audio-media](https://github.com/signalsandsorcery/scriptorium-audio-media) | Decode and encode, a sample store, streaming voices, crash-safe recording |
-| [Tapestry](https://signalsandsorcery.com/components/tapestry-session-model/) | [tapestry-session-model](https://github.com/signalsandsorcery/tapestry-session-model) | Tracks, clips, lanes and scenes; edits with undo; a crash-safe project store |
+| [Tapestry](https://signalsandsorcery.com/components/tapestry-session-model/) | [tapestry-session-model](https://github.com/signalsandsorcery/tapestry-session-model) | A crash-safe project store (tracks, clips, scenes and undo planned) |
 | [Procession](https://signalsandsorcery.com/components/procession-timeline-engine/) | [procession-timeline-engine](https://github.com/signalsandsorcery/procession-timeline-engine) | What plays in each block: regions, notes, automation, launches |
 | [Grimoire](https://signalsandsorcery.com/components/grimoire-daw-engine/) | [grimoire-daw-engine](https://github.com/signalsandsorcery/grimoire-daw-engine) | The assembled engine and its headless JSON-RPC protocol |
-| [Familiar](https://signalsandsorcery.com/components/familiar-plugin-sdk/) | [familiar-plugin-sdk](https://github.com/signalsandsorcery/familiar-plugin-sdk) | An SDK for plugins and panels that extend a Signals & Sorcery engine |
-| [Glyphwork](https://signalsandsorcery.com/components/glyphwork-audio-ui/) | [glyphwork-audio-ui](https://github.com/signalsandsorcery/glyphwork-audio-ui) | Audio UI widgets: meters, knobs, faders, waveforms |
+| [Familiar](https://signalsandsorcery.com/components/familiar-plugin-sdk/) | [familiar-plugin-sdk](https://github.com/signalsandsorcery/familiar-plugin-sdk) | Early extension SDK: a processor ABI and panel permission checks (panel API planned) |
+| [Glyphwork](https://signalsandsorcery.com/components/glyphwork-audio-ui/) | [glyphwork-audio-ui](https://github.com/signalsandsorcery/glyphwork-audio-ui) | Audio UI helpers in TypeScript (widgets planned) |
 
 The interactive side has its own repositories.
 [Wayfinder](https://github.com/signalsandsorcery/wayfinder-interactive-music) chooses and times the change from one
