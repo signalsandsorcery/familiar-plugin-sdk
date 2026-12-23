@@ -46,6 +46,14 @@ For both, these parts are planned:
   `check_abi_version` refuses a processor built for another version.
 - **[`familiar-panel-auth`](crates/familiar-panel-auth/src/lib.rs):** permission checks for panels. `PanelCapabilities` lists
   the methods and events a panel may use, and refuses the rest.
+- **[`familiar-instrument-abi`](crates/familiar-instrument-abi/src/lib.rs):** a synth-agnostic instrument interface.
+  `WebInstrument` covers create, assets, presets, MIDI and block rendering; `BlockAdapter` serves any run length
+  (a 128-frame Web Audio quantum, say) from fixed instrument blocks with no allocation, no added latency, and
+  silence after a trap. The JS export table for instruments in their own WebAssembly instance is in
+  [docs/web-instrument-abi.md](docs/web-instrument-abi.md).
+- **[`familiar-leyline-instrument`](crates/familiar-leyline-instrument/src/lib.rs):** `WasmInstrumentNode`, any
+  `WebInstrument` as a [Leyline](https://github.com/signalsandsorcery/leyline-audio-graph) node. A new preset
+  number under the same node id builds the new instance on the control thread and crossfades to it.
 
 There is no TypeScript package yet. The panel API is planned.
 

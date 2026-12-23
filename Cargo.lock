@@ -3,9 +3,30 @@
 version = 4
 
 [[package]]
+name = "familiar-instrument-abi"
+version = "0.1.0"
+
+[[package]]
+name = "familiar-leyline-instrument"
+version = "0.1.0"
+dependencies = [
+ "familiar-instrument-abi",
+ "leyline",
+ "leyline-notes",
+]
+
+[[package]]
 name = "familiar-panel-auth"
 version = "0.1.0"
 
 [[package]]
 name = "familiar-wasm-abi"
 version = "0.1.0"
+
+[[package]]
+name = "leyline"
+version = "0.6.0"
+
+[[package]]
+name = "leyline-notes"
+version = "0.6.0"

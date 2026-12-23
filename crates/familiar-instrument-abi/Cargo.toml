@@ -1,0 +1,11 @@
+[package]
+name = "familiar-instrument-abi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Synth-agnostic web instrument ABI: lifecycle, MIDI, preset and asset calls, and a zero-allocation block adapter for 128-frame render quanta."
+
+[dependencies]
