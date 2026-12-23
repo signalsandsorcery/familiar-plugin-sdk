@@ -15,6 +15,23 @@ pub enum AuthorityError<'a> {
     EventDenied(&'a str),
 }
 
+impl core::fmt::Display for AuthorityError<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            AuthorityError::MethodDenied(m) => write!(
+                f,
+                "the panel may not call \"{m}\": its manifest does not list this method. Add it to `methods` to allow it"
+            ),
+            AuthorityError::EventDenied(e) => write!(
+                f,
+                "the panel may not listen to \"{e}\": its manifest does not list this event. Add it to `events` to allow it"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for AuthorityError<'_> {}
+
 /// Least-privilege capability manifest for a panel.
 #[derive(Clone, Copy, Debug)]
 pub struct PanelCapabilities<'a> {
@@ -118,5 +135,20 @@ mod tests {
         };
         assert!(star.check_method("track.list").is_err());
         assert!(star.check_event("event.transport").is_err());
+    }
+
+    #[test]
+    fn a_refusal_names_what_was_asked_and_where_to_allow_it() {
+        extern crate alloc;
+        use alloc::string::ToString;
+        let caps = PanelCapabilities {
+            methods: &["a"],
+            events: &["b"],
+        };
+        let refused: &dyn core::error::Error = &caps.check_method("mixer.setLevel").unwrap_err();
+        let words = refused.to_string();
+        assert!(words.contains("\"mixer.setLevel\"") && words.contains("`methods`"));
+        let words = AuthorityError::EventDenied("meters").to_string();
+        assert!(words.contains("\"meters\"") && words.contains("`events`"));
     }
 }

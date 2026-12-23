@@ -22,6 +22,20 @@ pub enum AbiError {
     },
 }
 
+impl core::fmt::Display for AbiError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            AbiError::UnsupportedAbiVersion { found, expected } => write!(
+                f,
+                "the processor reports ABI {found:#010x} and this host needs {expected:#010x}. Build the processor against \
+                 the host's version of familiar-wasm-abi"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for AbiError {}
+
 /// Parameter descriptor exposed by a Familiar processor.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -285,5 +299,17 @@ mod tests {
         );
         node.set_param(params.id, params.max);
         assert_eq!(block(&mut node, 4).0, [params.max; 4]);
+    }
+
+    #[test]
+    fn a_version_refusal_names_both_versions() {
+        extern crate alloc;
+        use alloc::string::ToString;
+        let refused: &dyn core::error::Error = &AbiError::UnsupportedAbiVersion {
+            found: 0x4641_4D02,
+            expected: FAMILIAR_ABI_V1,
+        };
+        let words = refused.to_string();
+        assert!(words.contains("0x46414d02") && words.contains("0x46414d01"));
     }
 }
