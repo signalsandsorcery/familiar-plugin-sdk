@@ -129,7 +129,9 @@ The floor            Runecraft, Orrery
 
 ## Check the workspace
 
-The repository pins Rust 1.99.1. From the repository root, check the two workspace crates with the tracked lockfile.
+The repository pins Rust 1.99.1. One of the four crates uses
+[leyline-audio-graph](https://github.com/signalsandsorcery/leyline-audio-graph) by path, so clone that repository beside this
+one first. Then, from the repository root:
 
 ```sh
 cargo test --locked --workspace
