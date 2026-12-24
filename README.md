@@ -8,7 +8,7 @@ Familiar is the component that will let developers extend an engine with their o
 [Signals & Sorcery](https://signalsandsorcery.com/), a platform for creating and playing interactive music, and one of the open-source audio
 components its apps are built from. It works on its own in your application.
 
-**Status: Early implementation.** The workspace contains the WASM/native processor ABI and panel authorization crates. The rest of this page says what is planned.
+**Status: Early implementation.** The workspace contains a processor ABI (WebAssembly and native), an instrument ABI with a Leyline node for it, and panel permission checks. None of them is on crates.io yet. This page says for each part whether it exists or is planned.
 
 **Documentation:** [signalsandsorcery.com/components/familiar-plugin-sdk](https://signalsandsorcery.com/components/familiar-plugin-sdk/) · [all components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
