@@ -26,7 +26,9 @@ version = "0.1.0"
 [[package]]
 name = "leyline"
 version = "0.6.0"
+source = "git+https://github.com/signalsandsorcery/leyline-audio-graph?rev=ae08a1561185f97021b08807a6c18766b639ac8b#ae08a1561185f97021b08807a6c18766b639ac8b"
 
 [[package]]
 name = "leyline-notes"
 version = "0.6.0"
+source = "git+https://github.com/signalsandsorcery/leyline-audio-graph?rev=ae08a1561185f97021b08807a6c18766b639ac8b#ae08a1561185f97021b08807a6c18766b639ac8b"

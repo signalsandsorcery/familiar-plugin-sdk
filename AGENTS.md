@@ -20,4 +20,4 @@ cargo test --locked --workspace
 
 This repository has no CI yet, so run them yourself before you push.
 
-`familiar-leyline-instrument` uses [leyline-audio-graph](https://github.com/signalsandsorcery/leyline-audio-graph) by path. Clone that repository beside this one first, or Cargo refuses the whole workspace.
+`familiar-leyline-instrument` uses [leyline-audio-graph](https://github.com/signalsandsorcery/leyline-audio-graph) at the commit named in its `Cargo.toml`. Cargo fetches it, so one clone of this repository is enough.

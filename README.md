@@ -130,8 +130,7 @@ The floor            Runecraft, Orrery
 ## Check the workspace
 
 The repository pins Rust 1.99.1. One of the four crates uses
-[leyline-audio-graph](https://github.com/signalsandsorcery/leyline-audio-graph) by path, so clone that repository beside this
-one first. Then, from the repository root:
+[leyline-audio-graph](https://github.com/signalsandsorcery/leyline-audio-graph); Cargo fetches it. From the repository root:
 
 ```sh
 cargo test --locked --workspace
