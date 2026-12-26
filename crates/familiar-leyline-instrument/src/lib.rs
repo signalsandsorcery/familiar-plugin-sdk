@@ -27,6 +27,9 @@ pub const MAX_EVENTS_PER_RUN: usize = 256;
 /// cannot; the node is then silent.
 pub type InstrumentFactory<I> = Arc<dyn Fn(&Env) -> Option<I> + Send + Sync>;
 
+/// Like [`InstrumentFactory`], but also receives the node's `preset` identifier on every `make_state`.
+pub type PresetInstrumentFactory<I> = Arc<dyn Fn(&Env, u64) -> Option<I> + Send + Sync>;
+
 /// The audio-thread state of one instrument instance.
 pub struct InstrumentState<I> {
     instrument: Option<I>,
@@ -116,9 +119,40 @@ pub fn process_instrument<I: WebInstrument, E: Copy + 'static>(
         .render(instrument, &state.events[..n], left, right);
 }
 
+enum Factory<I> {
+    Legacy(InstrumentFactory<I>),
+    Preset(PresetInstrumentFactory<I>),
+}
+
+impl<I> Clone for Factory<I> {
+    fn clone(&self) -> Self {
+        match self {
+            Factory::Legacy(f) => Factory::Legacy(f.clone()),
+            Factory::Preset(f) => Factory::Preset(f.clone()),
+        }
+    }
+}
+
+impl<I> Factory<I> {
+    fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Factory::Legacy(a), Factory::Legacy(b)) => Arc::ptr_eq(a, b),
+            (Factory::Preset(a), Factory::Preset(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    fn make(&self, env: &Env, preset: u64) -> Option<I> {
+        match self {
+            Factory::Legacy(f) => f(env),
+            Factory::Preset(f) => f(env, preset),
+        }
+    }
+}
+
 /// A [`WebInstrument`] as a leyline node: one note event input, one stereo audio output.
 pub struct WasmInstrumentNode<I> {
-    factory: InstrumentFactory<I>,
+    factory: Factory<I>,
     preset: u64,
 }
 
@@ -126,9 +160,21 @@ impl<I> WasmInstrumentNode<I> {
     /// A node whose instances `factory` makes, playing preset number `preset`.
     ///
     /// The number is the host's own (a manifest index, a content hash); it only has to change when the
-    /// preset does.
+    /// preset does. Prefer [`WasmInstrumentNode::with_preset_factory`] so the factory receives `preset`
+    /// directly without external mutable state.
     pub fn new(factory: InstrumentFactory<I>, preset: u64) -> Self {
-        Self { factory, preset }
+        Self {
+            factory: Factory::Legacy(factory),
+            preset,
+        }
+    }
+
+    /// A node whose instances `factory` makes with the node's `preset` passed directly to every `make_state`.
+    pub fn with_preset_factory(factory: PresetInstrumentFactory<I>, preset: u64) -> Self {
+        Self {
+            factory: Factory::Preset(factory),
+            preset,
+        }
     }
 
     /// The same instrument with another preset: publishing it under the same id crossfades to a new instance.
@@ -168,11 +214,11 @@ impl<I: WebInstrument + Send + 'static> Node for WasmInstrumentNode<I> {
     }
 
     fn compatible_with(&self, older: &Self) -> bool {
-        self.preset == older.preset && Arc::ptr_eq(&self.factory, &older.factory)
+        self.preset == older.preset && self.factory.ptr_eq(&older.factory)
     }
 
     fn make_state(&self, env: &Env) -> Self::State {
-        InstrumentState::new((self.factory)(env))
+        InstrumentState::new(self.factory.make(env, self.preset))
     }
 
     fn process(&self, state: &mut Self::State, cx: &mut Process<'_, NoteEvent>) {
@@ -317,5 +363,41 @@ mod tests {
     fn a_factory_that_fails_gives_a_silent_node() {
         let state: InstrumentState<Level> = InstrumentState::new(None);
         assert!(state.instrument().is_none() && state.fault().is_none());
+    }
+
+    #[test]
+    fn preset_factory_receives_node_preset_on_make_state() {
+        let seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen_c = seen.clone();
+        let make: PresetInstrumentFactory<Level> = Arc::new(move |_env: &Env, preset: u64| {
+            seen_c.lock().expect("unpoisoned").push(preset);
+            let mut i = Level {
+                level: 0.0,
+                held: 0,
+                log: Arc::new(Mutex::new(Vec::new())),
+            };
+            i.load_preset(&[(preset.min(10)) as u8]).ok()?;
+            Some(i)
+        });
+        let node = WasmInstrumentNode::with_preset_factory(make, 3);
+        let swapped = node.with_preset(7);
+        let mut engine = Offline::new(Config::new(48_000, 128)).expect("valid config");
+        let synth = NodeId(1);
+
+        let mut d1 = Description::new();
+        d1.add(synth, node)
+            .connect_sends(synth.port(0))
+            .connect_output(synth.port(0), 0);
+        engine.control.publish(d1, When::AtFrame(0)).expect("ok");
+        let _ = render(&mut engine, 1);
+
+        let mut d2 = Description::new();
+        d2.add(synth, swapped)
+            .connect_sends(synth.port(0))
+            .connect_output(synth.port(0), 0);
+        engine.control.publish(d2, When::AtFrame(128)).expect("ok");
+        let _ = render(&mut engine, 1);
+
+        assert_eq!(*seen.lock().expect("unpoisoned"), vec![3, 7]);
     }
 }
