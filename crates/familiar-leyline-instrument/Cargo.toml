@@ -10,5 +10,5 @@ description = "WasmInstrumentNode: any familiar-instrument-abi instrument as a z
 
 [dependencies]
 familiar-instrument-abi = { path = "../familiar-instrument-abi" }
-leyline = { git = "https://github.com/signalsandsorcery/leyline-audio-graph", rev = "ae08a1561185f97021b08807a6c18766b639ac8b" }
-leyline-notes = { git = "https://github.com/signalsandsorcery/leyline-audio-graph", rev = "ae08a1561185f97021b08807a6c18766b639ac8b" }
+leyline = { git = "https://github.com/signalsandsorcery/leyline-audio-graph", rev = "1df4a6a1db2fd95c3249d88b83e158ab8d48995d" }
+leyline-notes = { git = "https://github.com/signalsandsorcery/leyline-audio-graph", rev = "1df4a6a1db2fd95c3249d88b83e158ab8d48995d" }

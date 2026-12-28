@@ -15,10 +15,12 @@
 use std::sync::Arc;
 
 pub use familiar_instrument_abi::{
-    BlockAdapter, DEFAULT_POLYPHONY, InstrumentError, Midi, TimedMidi, WebInstrument,
+    BlockAdapter, DEFAULT_POLYPHONY, InstrumentError, InstrumentEventKind, MAX_OUTPUT_BUSES, Midi,
+    NoteExpression, NoteExpressionKind, ParamChange, TimedInstrumentEvent, TimedMidi,
+    WEB_INSTRUMENT_ABI_V1, WEB_INSTRUMENT_ABI_V2, WebInstrument,
 };
 use leyline::{Env, EventPorts, Incoming, Node, Ports, Process, ResetCause};
-use leyline_notes::NoteEvent;
+use leyline_notes::{Expression, NoteEvent};
 
 /// Events one run may carry to the instrument before the rest are delivered at the run's start.
 pub const MAX_EVENTS_PER_RUN: usize = 256;
@@ -34,7 +36,7 @@ pub type PresetInstrumentFactory<I> = Arc<dyn Fn(&Env, u64) -> Option<I> + Send 
 pub struct InstrumentState<I> {
     instrument: Option<I>,
     adapter: BlockAdapter,
-    events: [TimedMidi; MAX_EVENTS_PER_RUN],
+    events: [TimedInstrumentEvent; MAX_EVENTS_PER_RUN],
 }
 
 impl<I: WebInstrument> InstrumentState<I> {
@@ -47,11 +49,16 @@ impl<I: WebInstrument> InstrumentState<I> {
         Self {
             instrument: if silent { None } else { instrument },
             adapter: adapter.unwrap_or_else(|| BlockAdapter::new(1).expect("1 is served")),
-            events: [TimedMidi {
-                frame: 0,
-                midi: Midi::new(0, 0, 0),
-            }; MAX_EVENTS_PER_RUN],
+            events: [TimedInstrumentEvent::midi(0, Midi::new(0, 0, 0)); MAX_EVENTS_PER_RUN],
         }
+    }
+
+    /// Creates a state and invokes [`WebInstrument::prepare`] with `sample_rate` and `max_block`.
+    pub fn new_prepared(mut instrument: Option<I>, sample_rate: u32, max_block: usize) -> Self {
+        if let Some(ref mut inst) = instrument {
+            inst.prepare(sample_rate, max_block);
+        }
+        Self::new(instrument)
     }
 
     /// The instrument, if the state has one.
@@ -65,58 +72,177 @@ impl<I: WebInstrument> InstrumentState<I> {
     }
 }
 
+fn map_expression(kind: Expression) -> Option<NoteExpressionKind> {
+    match kind {
+        Expression::Tuning => Some(NoteExpressionKind::Tuning),
+        Expression::Pressure => Some(NoteExpressionKind::Pressure),
+        Expression::Timbre => Some(NoteExpressionKind::Timbre),
+        Expression::Volume => Some(NoteExpressionKind::Volume),
+        Expression::Pan => Some(NoteExpressionKind::Pan),
+        _ => None,
+    }
+}
+
 /// Processes one run for an instrument whose graph uses event type `E`.
 ///
 /// `to_note` picks the note events out of `E`. Event input 0 feeds the instrument and audio output 0 (stereo)
-/// receives it. A reset releases every note on every channel, except the one an instance gets when it is
-/// replaced: it keeps sounding while the graph fades it out. Use this from your own `Node` when your graph
-/// has an event type other than [`NoteEvent`].
+/// receives it (plus auxiliary stereo output ports `1..` when multi-bus output is enabled). A reset releases
+/// every note on every channel, except the one an instance gets when it is replaced: it keeps sounding while
+/// the graph fades it out.
 pub fn process_instrument<I: WebInstrument, E: Copy + 'static>(
     state: &mut InstrumentState<I>,
     cx: &mut Process<'_, E>,
     to_note: impl Fn(&E) -> Option<NoteEvent>,
 ) {
+    process_instrument_with_params(state, cx, to_note, |_| None);
+}
+
+/// Like [`process_instrument`], also extracting sample-stamped parameter automation events via `to_param`.
+pub fn process_instrument_with_params<I: WebInstrument, E: Copy + 'static>(
+    state: &mut InstrumentState<I>,
+    cx: &mut Process<'_, E>,
+    to_note: impl Fn(&E) -> Option<NoteEvent>,
+    to_param: impl Fn(&E) -> Option<ParamChange>,
+) {
+    let frames = cx.frames();
     let mut p = cx.parts();
-    let mut out = p.outputs.port(0);
+    let out_ports = p.outputs.len();
+    if out_ports == 0 {
+        return;
+    }
     let Some(instrument) = state.instrument.as_mut() else {
-        out.fill(0.0);
+        for port_idx in 0..out_ports {
+            p.outputs.port(port_idx).fill(0.0);
+        }
         return;
     };
     let mut n = 0;
-    let mut push = |frame: u32, midi: Midi, instrument: &mut I| {
+    let mut push = |ev: TimedInstrumentEvent, instrument: &mut I| {
         if n < MAX_EVENTS_PER_RUN {
-            state.events[n] = TimedMidi { frame, midi };
+            state.events[n] = ev;
             n += 1;
         } else {
-            instrument.midi(midi);
+            match ev.kind {
+                InstrumentEventKind::Midi(m) => instrument.midi(m),
+                InstrumentEventKind::Param(pc) => {
+                    if pc.value.is_finite() {
+                        instrument.set_param(pc.id, pc.value);
+                    }
+                }
+                InstrumentEventKind::Expression(ex) => {
+                    if ex.value.is_finite() {
+                        instrument.note_expression(ex);
+                    }
+                }
+            }
         }
     };
     if !p.events_in.is_empty() {
         for e in p.events_in.port(0) {
             match e.kind {
                 Incoming::Event(ref ev) => {
-                    if let Some([s, d1, d2]) = to_note(ev).and_then(|note| note.to_midi1()) {
-                        push(e.frame, Midi::new(s, d1, d2), instrument);
+                    if let Some(pc) = to_param(ev) {
+                        push(
+                            TimedInstrumentEvent {
+                                frame: e.frame,
+                                kind: InstrumentEventKind::Param(pc),
+                            },
+                            instrument,
+                        );
+                    } else if let Some(note) = to_note(ev) {
+                        if let NoteEvent::Expression { id, kind, value } = note {
+                            if let Some(mapped) = map_expression(kind) {
+                                push(
+                                    TimedInstrumentEvent::expression(e.frame, id.0, mapped, value),
+                                    instrument,
+                                );
+                            }
+                        } else if let Some([s, d1, d2]) = note.to_midi1() {
+                            push(
+                                TimedInstrumentEvent::midi(e.frame, Midi::new(s, d1, d2)),
+                                instrument,
+                            );
+                        }
                     }
                 }
                 // A replaced instance keeps its notes while the graph fades it out.
                 Incoming::Reset(ResetCause::Leaving) => {}
                 Incoming::Reset(_) => {
                     for ch in 0..16 {
-                        push(e.frame, Midi::all_notes_off(ch), instrument);
+                        push(
+                            TimedInstrumentEvent::midi(e.frame, Midi::all_notes_off(ch)),
+                            instrument,
+                        );
                     }
                 }
             }
         }
     }
-    let mut channels = out.iter_mut();
-    let (Some(left), Some(right)) = (channels.next(), channels.next()) else {
+    if out_ports == 1 {
+        let mut out = p.outputs.port(0);
+        let mut channels = out.iter_mut();
+        let (Some(left), Some(right)) = (channels.next(), channels.next()) else {
+            return;
+        };
+        let _ = state
+            .adapter
+            .render_events(instrument, &state.events[..n], left, right);
         return;
-    };
-    // A fault is already silence in `left` and `right`, and is kept in the state for the host to read.
-    let _ = state
-        .adapter
-        .render(instrument, &state.events[..n], left, right);
+    }
+
+    let bus_count = out_ports.min(MAX_OUTPUT_BUSES);
+    let mut tmp_l = [[0.0f32; 128]; MAX_OUTPUT_BUSES];
+    let mut tmp_r = [[0.0f32; 128]; MAX_OUTPUT_BUSES];
+    let mut done = 0usize;
+    let mut ev_idx = 0usize;
+    while done < frames {
+        let chunk = (frames - done).min(128);
+        let chunk_end = (done + chunk) as u32;
+        let start_ev = ev_idx;
+        let mut local_events =
+            [TimedInstrumentEvent::midi(0, Midi::new(0, 0, 0)); MAX_EVENTS_PER_RUN];
+        let mut local_n = 0usize;
+        while ev_idx < n && state.events[ev_idx].frame < chunk_end {
+            let mut cev = state.events[ev_idx];
+            cev.frame = cev.frame.saturating_sub(done as u32);
+            local_events[local_n] = cev;
+            local_n += 1;
+            ev_idx += 1;
+        }
+        let _ = start_ev;
+        let mut buses: [(&mut [f32], &mut [f32]); MAX_OUTPUT_BUSES] = {
+            let [l0, l1, l2, l3, l4, l5, l6, l7] = &mut tmp_l;
+            let [r0, r1, r2, r3, r4, r5, r6, r7] = &mut tmp_r;
+            [
+                (&mut l0[..chunk], &mut r0[..chunk]),
+                (&mut l1[..chunk], &mut r1[..chunk]),
+                (&mut l2[..chunk], &mut r2[..chunk]),
+                (&mut l3[..chunk], &mut r3[..chunk]),
+                (&mut l4[..chunk], &mut r4[..chunk]),
+                (&mut l5[..chunk], &mut r5[..chunk]),
+                (&mut l6[..chunk], &mut r6[..chunk]),
+                (&mut l7[..chunk], &mut r7[..chunk]),
+            ]
+        };
+        let _ = state.adapter.render_multi_bus(
+            instrument,
+            &local_events[..local_n],
+            &mut buses[..bus_count],
+            chunk,
+        );
+        for (b, bus) in buses.iter().enumerate().take(bus_count) {
+            let mut port = p.outputs.port(b);
+            let mut chs = port.iter_mut();
+            if let (Some(l), Some(r)) = (chs.next(), chs.next()) {
+                l[done..done + chunk].copy_from_slice(&bus.0[..chunk]);
+                r[done..done + chunk].copy_from_slice(&bus.1[..chunk]);
+            }
+        }
+        for b in bus_count..out_ports {
+            p.outputs.port(b).fill(0.0);
+        }
+        done += chunk;
+    }
 }
 
 enum Factory<I> {
@@ -150,10 +276,13 @@ impl<I> Factory<I> {
     }
 }
 
-/// A [`WebInstrument`] as a leyline node: one note event input, one stereo audio output.
+const STEREO_BUS_COUNTS: [u16; MAX_OUTPUT_BUSES] = [2; MAX_OUTPUT_BUSES];
+
+/// A [`WebInstrument`] as a leyline node: one note event input, one or more stereo audio outputs.
 pub struct WasmInstrumentNode<I> {
     factory: Factory<I>,
     preset: u64,
+    output_buses: usize,
 }
 
 impl<I> WasmInstrumentNode<I> {
@@ -166,6 +295,7 @@ impl<I> WasmInstrumentNode<I> {
         Self {
             factory: Factory::Legacy(factory),
             preset,
+            output_buses: 1,
         }
     }
 
@@ -174,7 +304,14 @@ impl<I> WasmInstrumentNode<I> {
         Self {
             factory: Factory::Preset(factory),
             preset,
+            output_buses: 1,
         }
+    }
+
+    /// Configures the number of stereo output ports (`1..=MAX_OUTPUT_BUSES`) exposed to `leyline`.
+    pub fn with_output_buses(mut self, buses: usize) -> Self {
+        self.output_buses = buses.clamp(1, MAX_OUTPUT_BUSES);
+        self
     }
 
     /// The same instrument with another preset: publishing it under the same id crossfades to a new instance.
@@ -182,12 +319,18 @@ impl<I> WasmInstrumentNode<I> {
         Self {
             factory: self.factory.clone(),
             preset,
+            output_buses: self.output_buses,
         }
     }
 
     /// The preset number.
     pub fn preset(&self) -> u64 {
         self.preset
+    }
+
+    /// Number of stereo output buses exposed by this node.
+    pub fn output_buses(&self) -> usize {
+        self.output_buses
     }
 }
 
@@ -196,7 +339,7 @@ impl<I: WebInstrument + Send + 'static> Node for WasmInstrumentNode<I> {
     type Event = NoteEvent;
 
     fn ports(&self) -> Ports<'_> {
-        Ports::new(&[], &[2])
+        Ports::new(&[], &STEREO_BUS_COUNTS[..self.output_buses])
     }
 
     fn event_ports(&self) -> EventPorts {
@@ -214,11 +357,17 @@ impl<I: WebInstrument + Send + 'static> Node for WasmInstrumentNode<I> {
     }
 
     fn compatible_with(&self, older: &Self) -> bool {
-        self.preset == older.preset && self.factory.ptr_eq(&older.factory)
+        self.preset == older.preset
+            && self.output_buses == older.output_buses
+            && self.factory.ptr_eq(&older.factory)
     }
 
     fn make_state(&self, env: &Env) -> Self::State {
-        InstrumentState::new(self.factory.make(env, self.preset))
+        InstrumentState::new_prepared(
+            self.factory.make(env, self.preset),
+            env.sample_rate,
+            env.max_block as usize,
+        )
     }
 
     fn process(&self, state: &mut Self::State, cx: &mut Process<'_, NoteEvent>) {
@@ -399,5 +548,110 @@ mod tests {
         let _ = render(&mut engine, 1);
 
         assert_eq!(*seen.lock().expect("unpoisoned"), vec![3, 7]);
+    }
+
+    struct ExpressiveMultiBus {
+        prepared: Arc<Mutex<(u32, usize)>>,
+        tuning: f32,
+        held: bool,
+    }
+
+    impl WebInstrument for ExpressiveMultiBus {
+        fn block_size(&self) -> usize {
+            32
+        }
+        fn stage_asset(&mut self, _: &str, _: &[u8]) -> Result<(), InstrumentError> {
+            Ok(())
+        }
+        fn refresh_assets(&mut self) {}
+        fn set_polyphony(&mut self, _: u32) {}
+        fn load_preset(&mut self, _: &[u8]) -> Result<(), InstrumentError> {
+            Ok(())
+        }
+        fn prepare(&mut self, sample_rate: u32, max_block: usize) {
+            *self.prepared.lock().expect("unpoisoned") = (sample_rate, max_block);
+        }
+        fn midi(&mut self, m: Midi) {
+            if (m.status & 0xF0) == 0x90 && m.data2 > 0 {
+                self.held = true;
+            }
+        }
+        fn note_expression(&mut self, expr: NoteExpression) {
+            if expr.kind == NoteExpressionKind::Tuning {
+                self.tuning = expr.value;
+            }
+        }
+        fn supports_variable_subblocks(&self) -> bool {
+            true
+        }
+        fn render_block(&mut self, l: &mut [f32], r: &mut [f32]) -> Result<(), InstrumentError> {
+            self.render_subblock(l, r)
+        }
+        fn render_subblock(&mut self, l: &mut [f32], r: &mut [f32]) -> Result<(), InstrumentError> {
+            let v = if self.held { 0.25 + self.tuning } else { 0.0 };
+            l.fill(v);
+            r.fill(v);
+            Ok(())
+        }
+        fn render_buses(
+            &mut self,
+            buses: &mut [(&mut [f32], &mut [f32])],
+            frames: usize,
+        ) -> Result<(), InstrumentError> {
+            if let Some((b0, rest)) = buses.split_first_mut() {
+                self.render_subblock(&mut b0.0[..frames], &mut b0.1[..frames])?;
+                if let Some(b1) = rest.first_mut() {
+                    let aux = if self.held { 0.75 } else { 0.0 };
+                    b1.0[..frames].fill(aux);
+                    b1.1[..frames].fill(-aux);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn v2_prepare_sample_rate_mpe_expression_and_multi_bus_through_leyline() {
+        let prepared = Arc::new(Mutex::new((0u32, 0usize)));
+        let prep_c = prepared.clone();
+        let make: PresetInstrumentFactory<ExpressiveMultiBus> = Arc::new(move |_env, _preset| {
+            Some(ExpressiveMultiBus {
+                prepared: prep_c.clone(),
+                tuning: 0.0,
+                held: false,
+            })
+        });
+        let node = WasmInstrumentNode::with_preset_factory(make, 1).with_output_buses(2);
+        let mut cfg = Config::new(192_000, 64);
+        cfg.output_channels = 4;
+        let mut engine = Offline::new(cfg).expect("192 kHz 4-out config");
+        let synth = NodeId(1);
+        let mut desc = Description::new();
+        desc.add(synth, node)
+            .connect_sends(synth.port(0))
+            .connect_output(synth.port(0), 0)
+            .connect_output(synth.port(1), 2);
+        engine.control.publish(desc, When::AtFrame(0)).unwrap();
+
+        assert_eq!(*prepared.lock().expect("unpoisoned"), (192_000, 64));
+
+        // Send microtonal tuned note-on at sample 19 inside the 64-frame block!
+        for ev in NoteEvent::tuned_on(NoteId(7), 0, 60, 0.8, 0.5) {
+            engine
+                .control
+                .send(synth, 0, ev, Time::Processing(19))
+                .unwrap();
+        }
+        let (mut l0, mut r0, mut l1, mut r1) =
+            ([0.0f32; 64], [0.0f32; 64], [0.0f32; 64], [0.0f32; 64]);
+        let mut outs: [&mut [f32]; 4] = [&mut l0, &mut r0, &mut l1, &mut r1];
+        engine.render(Io::new(64, &[], &mut outs));
+
+        // Sample-accurate at frame 19 on both stereo buses!
+        assert!(l0[..19].iter().all(|&x| x == 0.0));
+        assert!(l0[19..].iter().all(|&x| (x - 0.75).abs() < 1e-6));
+        assert!(l1[..19].iter().all(|&x| x == 0.0));
+        assert!(l1[19..].iter().all(|&x| (x - 0.75).abs() < 1e-6));
+        assert!(r1[19..].iter().all(|&x| (x + 0.75).abs() < 1e-6));
     }
 }

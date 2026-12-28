@@ -10,6 +10,12 @@
 /// ABI magic version (`"FAMP"` + v1).
 pub const FAMILIAR_ABI_V1: u32 = 0x4641_4D01;
 
+/// ABI magic version (`"FAMP"` + v2: sample-accurate parameter automation, note/MPE events, and multi-bus I/O).
+pub const FAMILIAR_ABI_V2: u32 = 0x4641_4D02;
+
+/// Maximum number of planar channels supported by zero-allocation sub-block slicing in [`FamiliarProcessor::process_events`].
+pub const MAX_PROCESSOR_CHANNELS: usize = 32;
+
 /// ABI compatibility error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AbiError {
@@ -77,6 +83,69 @@ pub fn check_abi_version(info: ProcessorInfo) -> Result<(), AbiError> {
     Ok(())
 }
 
+/// Validates a processor's ABI version against [`FAMILIAR_ABI_V1`] or [`FAMILIAR_ABI_V2`], returning the matched version.
+pub fn check_abi_v1_or_v2(info: ProcessorInfo) -> Result<u32, AbiError> {
+    if info.abi_version == FAMILIAR_ABI_V1 || info.abi_version == FAMILIAR_ABI_V2 {
+        Ok(info.abi_version)
+    } else {
+        Err(AbiError::UnsupportedAbiVersion {
+            found: info.abi_version,
+            expected: FAMILIAR_ABI_V2,
+        })
+    }
+}
+
+/// Multi-bus channel counts declared by a [`FAMILIAR_ABI_V2`] processor.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BusLayout {
+    /// Main input bus channel count (`0` for generators).
+    pub main_inputs: u16,
+    /// Auxiliary / sidechain input bus channel count (`0` when unused).
+    pub sidechain_inputs: u16,
+    /// Main output bus channel count.
+    pub main_outputs: u16,
+    /// Auxiliary output bus channel count (`0` when unused).
+    pub aux_outputs: u16,
+}
+
+/// Sample-stamped parameter automation point within an audio block (`FAMILIAR_ABI_V2`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimedParam {
+    /// 0-indexed frame offset within the block.
+    pub frame: u32,
+    /// Stable parameter ID.
+    pub id: u32,
+    /// Target parameter value.
+    pub value: f32,
+}
+
+/// MIDI or per-note MPE expression event delivered to a [`FAMILIAR_ABI_V2`] processor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ProcessorNoteEvent {
+    /// 3-byte MIDI 1.0 channel message (`[status, data1, data2]`).
+    Midi([u8; 3]),
+    /// Per-note expression (`note_id`, `kind`: 0=Tuning, 1=Volume, 2=Pan, 3=Timbre, 4=Pressure, `value`).
+    NoteExpression {
+        /// Active note identifier.
+        note_id: u32,
+        /// Expression dimension code.
+        kind: u8,
+        /// Expression value.
+        value: f32,
+    },
+}
+
+/// Sample-stamped note or MPE event within an audio block (`FAMILIAR_ABI_V2`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimedNoteEvent {
+    /// 0-indexed frame offset within the block.
+    pub frame: u32,
+    /// Note or expression payload.
+    pub event: ProcessorNoteEvent,
+}
+
 /// Portable processor trait implemented by Rust DSP nodes and wrapped by either `leyline::Node`
 /// or `wasm32` C-ABI exports.
 pub trait FamiliarProcessor {
@@ -91,6 +160,92 @@ pub trait FamiliarProcessor {
     fn set_param(&mut self, id: u32, value: f32);
     /// Processes one planar block (`inputs[ch][..frames]` -> `outputs[ch][..frames]`).
     fn process(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]], frames: usize);
+
+    /// Multi-bus I/O layout (`FAMILIAR_ABI_V2`). Defaults to a single main input/output bus matching [`FamiliarProcessor::info`].
+    fn bus_layout(&self) -> BusLayout {
+        let info = self.info();
+        BusLayout {
+            main_inputs: info.audio_inputs,
+            sidechain_inputs: 0,
+            main_outputs: info.audio_outputs,
+            aux_outputs: 0,
+        }
+    }
+
+    /// Delivers one MIDI or per-note MPE expression event (`FAMILIAR_ABI_V2`). Default is a no-op for pure audio FX.
+    fn on_note_event(&mut self, _event: ProcessorNoteEvent) {}
+
+    /// Processes `frames` with sample-accurate parameter automation (`params`, sorted by `frame`) and
+    /// note/expression events (`notes`, sorted by `frame`) (`FAMILIAR_ABI_V2`).
+    ///
+    /// By default, splits `[0..frames)` at exact event offsets without heap allocation and invokes
+    /// [`FamiliarProcessor::set_param`], [`FamiliarProcessor::on_note_event`], and [`FamiliarProcessor::process`].
+    fn process_events(
+        &mut self,
+        inputs: &[&[f32]],
+        outputs: &mut [&mut [f32]],
+        frames: usize,
+        params: &[TimedParam],
+        notes: &[TimedNoteEvent],
+    ) {
+        if params.is_empty() && notes.is_empty() {
+            self.process(inputs, outputs, frames);
+            return;
+        }
+        let in_ch = inputs.len().min(MAX_PROCESSOR_CHANNELS);
+        let out_ch = outputs.len().min(MAX_PROCESSOR_CHANNELS);
+        let mut p_idx = 0usize;
+        let mut n_idx = 0usize;
+        let mut pos = 0usize;
+
+        while pos < frames {
+            while let Some(p) = params.get(p_idx).filter(|p| (p.frame as usize) <= pos) {
+                self.set_param(p.id, p.value);
+                p_idx += 1;
+            }
+            while let Some(n) = notes.get(n_idx).filter(|n| (n.frame as usize) <= pos) {
+                self.on_note_event(n.event);
+                n_idx += 1;
+            }
+            let next_p = params
+                .get(p_idx)
+                .map(|p| (p.frame as usize).min(frames))
+                .unwrap_or(frames);
+            let next_n = notes
+                .get(n_idx)
+                .map(|n| (n.frame as usize).min(frames))
+                .unwrap_or(frames);
+            let end = next_p.min(next_n).max(pos + 1).min(frames);
+            let seg = end - pos;
+
+            let mut in_slices: [&[f32]; MAX_PROCESSOR_CHANNELS] = [&[]; MAX_PROCESSOR_CHANNELS];
+            for (c, slot) in in_slices.iter_mut().enumerate().take(in_ch) {
+                let ch_buf = inputs[c];
+                *slot = if pos < ch_buf.len() {
+                    let hi = end.min(ch_buf.len());
+                    &ch_buf[pos..hi]
+                } else {
+                    &[]
+                };
+            }
+            // Split output slices cleanly for `[pos..end)` across `out_ch` channels.
+            let mut out_tmp: [&mut [f32]; MAX_PROCESSOR_CHANNELS] = Default::default();
+            for (c, out_buf) in outputs.iter_mut().enumerate().take(out_ch) {
+                if pos < out_buf.len() {
+                    let hi = end.min(out_buf.len());
+                    out_tmp[c] = &mut out_buf[pos..hi];
+                }
+            }
+            self.process(&in_slices[..in_ch], &mut out_tmp[..out_ch], seg);
+            pos = end;
+        }
+        for p in &params[p_idx..] {
+            self.set_param(p.id, p.value);
+        }
+        for n in &notes[n_idx..] {
+            self.on_note_event(n.event);
+        }
+    }
 }
 
 /// Validates `proc.info()` against `host_abi` (must equal [`FAMILIAR_ABI_V1`]) and processes one block.
@@ -110,6 +265,29 @@ pub fn validate_and_process<P: FamiliarProcessor>(
     }
     check_abi_version(info)?;
     proc.process(inputs, outputs, frames);
+    Ok(())
+}
+
+/// Validates `proc.info()` against `host_abi` (accepting [`FAMILIAR_ABI_V1`] or [`FAMILIAR_ABI_V2`]) and
+/// runs [`FamiliarProcessor::process_events`] with sample-accurate automation and note events.
+pub fn validate_and_process_v2<P: FamiliarProcessor>(
+    proc: &mut P,
+    host_abi: u32,
+    inputs: &[&[f32]],
+    outputs: &mut [&mut [f32]],
+    frames: usize,
+    params: &[TimedParam],
+    notes: &[TimedNoteEvent],
+) -> Result<(), AbiError> {
+    let info = proc.info();
+    if info.abi_version != host_abi {
+        return Err(AbiError::UnsupportedAbiVersion {
+            found: info.abi_version,
+            expected: host_abi,
+        });
+    }
+    check_abi_v1_or_v2(info)?;
+    proc.process_events(inputs, outputs, frames, params, notes);
     Ok(())
 }
 
@@ -311,5 +489,49 @@ mod tests {
         };
         let words = refused.to_string();
         assert!(words.contains("0x46414d02") && words.contains("0x46414d01"));
+    }
+
+    #[test]
+    fn v2_sample_accurate_param_slicing_and_abi_negotiation() {
+        let mut gain = GainProcessor::default();
+        gain.prepare(384_000, 64);
+        assert_eq!(check_abi_v1_or_v2(gain.info()), Ok(FAMILIAR_ABI_V1));
+        assert_eq!(
+            gain.bus_layout(),
+            BusLayout {
+                main_inputs: 2,
+                sidechain_inputs: 0,
+                main_outputs: 2,
+                aux_outputs: 0,
+            }
+        );
+
+        let in_l = [1.0f32; 8];
+        let in_r = [-1.0f32; 8];
+        let (mut out_l, mut out_r) = ([0.0f32; 8], [0.0f32; 8]);
+        let params = [
+            TimedParam {
+                frame: 3,
+                id: 0,
+                value: 0.5,
+            },
+            TimedParam {
+                frame: 6,
+                id: 0,
+                value: 1.5,
+            },
+        ];
+        validate_and_process_v2(
+            &mut gain,
+            FAMILIAR_ABI_V1,
+            &[&in_l, &in_r],
+            &mut [&mut out_l, &mut out_r],
+            8,
+            &params,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(out_l, [1.0, 1.0, 1.0, 0.5, 0.5, 0.5, 1.5, 1.5]);
+        assert_eq!(out_r, [-1.0, -1.0, -1.0, -0.5, -0.5, -0.5, -1.5, -1.5]);
     }
 }

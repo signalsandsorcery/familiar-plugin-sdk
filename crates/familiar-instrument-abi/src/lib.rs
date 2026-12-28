@@ -16,6 +16,12 @@
 /// ABI magic version (`"FWI"` + v1).
 pub const WEB_INSTRUMENT_ABI_V1: u32 = 0x4657_4901;
 
+/// ABI magic version (`"FWI"` + v2: sample-accurate events, parameters, per-note expression, and multi-bus output).
+pub const WEB_INSTRUMENT_ABI_V2: u32 = 0x4657_4902;
+
+/// Maximum number of stereo output buses [`BlockAdapter::render_multi_bus`] buffers without allocation.
+pub const MAX_OUTPUT_BUSES: usize = 8;
+
 /// The largest instrument block [`BlockAdapter`] accepts, in frames: one Web Audio render quantum.
 pub const MAX_BLOCK: usize = 128;
 
@@ -63,6 +69,99 @@ pub struct TimedMidi {
     pub frame: u32,
     /// The message.
     pub midi: Midi,
+}
+
+/// Per-note expression dimension (MPE / microtonal / CLAP / VST3 note expression).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteExpressionKind {
+    /// Pitch offset in semitones from the note's MIDI key (`-120.0..=+120.0`).
+    Tuning = 0,
+    /// Per-note linear gain multiplier (`0.0..=4.0`, `1.0` = unity).
+    Volume = 1,
+    /// Per-note stereo pan (`-1.0` = left, `0.0` = center, `+1.0` = right).
+    Pan = 2,
+    /// Per-note brightness / timbre (`0.0..=1.0`, MPE CC74).
+    Timbre = 3,
+    /// Per-note pressure / aftertouch (`0.0..=1.0`).
+    Pressure = 4,
+}
+
+/// Per-note expression change targeting an active note identifier.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoteExpression {
+    /// Host-assigned note identifier matching `NoteEvent::On::id`.
+    pub note_id: u32,
+    /// Expression dimension.
+    pub kind: NoteExpressionKind,
+    /// Expression value.
+    pub value: f32,
+}
+
+/// Continuous instrument parameter change (`WEB_INSTRUMENT_ABI_V2`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParamChange {
+    /// Stable parameter identifier.
+    pub id: u32,
+    /// Parameter value.
+    pub value: f32,
+}
+
+/// Payload of a sample-stamped [`TimedInstrumentEvent`] (`WEB_INSTRUMENT_ABI_V2`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InstrumentEventKind {
+    /// MIDI 1.0 channel message.
+    Midi(Midi),
+    /// Continuous parameter automation point.
+    Param(ParamChange),
+    /// Per-note microtonal / MPE expression point.
+    Expression(NoteExpression),
+}
+
+/// Sample-accurate event delivered within an audio run (`0` is the run's first frame).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimedInstrumentEvent {
+    /// Frame offset within the run.
+    pub frame: u32,
+    /// Event payload.
+    pub kind: InstrumentEventKind,
+}
+
+impl TimedInstrumentEvent {
+    /// Wraps a MIDI message at `frame`.
+    pub const fn midi(frame: u32, midi: Midi) -> Self {
+        Self {
+            frame,
+            kind: InstrumentEventKind::Midi(midi),
+        }
+    }
+
+    /// Wraps a parameter change at `frame`.
+    pub const fn param(frame: u32, id: u32, value: f32) -> Self {
+        Self {
+            frame,
+            kind: InstrumentEventKind::Param(ParamChange { id, value }),
+        }
+    }
+
+    /// Wraps a per-note expression at `frame`.
+    pub const fn expression(
+        frame: u32,
+        note_id: u32,
+        kind: NoteExpressionKind,
+        value: f32,
+    ) -> Self {
+        Self {
+            frame,
+            kind: InstrumentEventKind::Expression(NoteExpression {
+                note_id,
+                kind,
+                value,
+            }),
+        }
+    }
 }
 
 /// Why an instrument call failed.
@@ -124,6 +223,57 @@ pub trait WebInstrument {
     fn midi(&mut self, midi: Midi);
     /// Renders exactly [`block_size`](WebInstrument::block_size) frames into `left` and `right`.
     fn render_block(&mut self, left: &mut [f32], right: &mut [f32]) -> Result<(), InstrumentError>;
+
+    /// Informs the instrument of the host's sample rate (e.g. `44_100` to `768_000` Hz) and maximum run size
+    /// before audio rendering begins (`WEB_INSTRUMENT_ABI_V2`). Default is a no-op for V1 instruments.
+    fn prepare(&mut self, _sample_rate: u32, _max_block: usize) {}
+
+    /// Sets a continuous parameter on the audio thread (`WEB_INSTRUMENT_ABI_V2`). Non-finite values are ignored.
+    fn set_param(&mut self, _id: u32, _value: f32) {}
+
+    /// Applies a per-note microtonal or MPE expression (`WEB_INSTRUMENT_ABI_V2`).
+    fn note_expression(&mut self, _expr: NoteExpression) {}
+
+    /// Number of stereo output buses exposed by the instrument (`1..=MAX_OUTPUT_BUSES`). Defaults to `1`.
+    fn output_buses(&self) -> usize {
+        1
+    }
+
+    /// Returns `true` if [`WebInstrument::render_subblock`] accepts variable lengths `1..=block_size()` so
+    /// [`BlockAdapter::render_events`] can split sub-blocks at exact sample offsets (`0` jitter).
+    fn supports_variable_subblocks(&self) -> bool {
+        false
+    }
+
+    /// Renders `1..=block_size()` frames into `left` and `right` (`WEB_INSTRUMENT_ABI_V2`).
+    /// Only called with lengths `< block_size()` when [`WebInstrument::supports_variable_subblocks`] is `true`.
+    fn render_subblock(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> Result<(), InstrumentError> {
+        self.render_block(left, right)
+    }
+
+    /// Renders `frames` (`1..=block_size()`) across one or more stereo output buses (`WEB_INSTRUMENT_ABI_V2`).
+    /// By default renders bus 0 via [`WebInstrument::render_subblock`] and writes silence to auxiliary buses.
+    fn render_buses(
+        &mut self,
+        buses: &mut [(&mut [f32], &mut [f32])],
+        frames: usize,
+    ) -> Result<(), InstrumentError> {
+        let Some((first, rest)) = buses.split_first_mut() else {
+            return Ok(());
+        };
+        let n = frames.min(first.0.len()).min(first.1.len());
+        self.render_subblock(&mut first.0[..n], &mut first.1[..n])?;
+        for (l, r) in rest.iter_mut() {
+            let m = frames.min(l.len()).min(r.len());
+            l[..m].fill(0.0);
+            r[..m].fill(0.0);
+        }
+        Ok(())
+    }
 }
 
 /// Is `rel_path` a path an instrument may stage an asset at?
@@ -264,6 +414,216 @@ impl BlockAdapter {
         }
         for e in &events[next..] {
             instrument.midi(e.midi);
+        }
+        Ok(())
+    }
+
+    fn deliver_event<I: WebInstrument + ?Sized>(instrument: &mut I, kind: InstrumentEventKind) {
+        match kind {
+            InstrumentEventKind::Midi(m) => instrument.midi(m),
+            InstrumentEventKind::Param(p) => {
+                if p.value.is_finite() {
+                    instrument.set_param(p.id, p.value);
+                }
+            }
+            InstrumentEventKind::Expression(ex) => {
+                if ex.value.is_finite() {
+                    instrument.note_expression(ex);
+                }
+            }
+        }
+    }
+
+    /// Renders `min(left.len(), right.len())` frames while delivering MIDI, parameter, and per-note expression
+    /// events (`events`, sorted by `frame`).
+    ///
+    /// When `instrument.supports_variable_subblocks()` is `true`, blocks are split at exact event `frame`
+    /// boundaries for 1-sample-accurate automation and note timing; otherwise fixed `block_size()` quanta are used.
+    pub fn render_events<I: WebInstrument + ?Sized>(
+        &mut self,
+        instrument: &mut I,
+        events: &[TimedInstrumentEvent],
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> Result<(), InstrumentError> {
+        let frames = left.len().min(right.len());
+        if let Some(fault) = self.fault {
+            left[..frames].fill(0.0);
+            right[..frames].fill(0.0);
+            return Err(fault);
+        }
+        if instrument.supports_variable_subblocks() {
+            // Drain any leftover buffered fixed-block tail first if switching modes.
+            let len = self.len;
+            let mut next = 0usize;
+            let mut i = 0usize;
+            while self.pos < len && i < frames {
+                let take = (len - self.pos).min(frames - i);
+                left[i..i + take].copy_from_slice(&self.left[self.pos..self.pos + take]);
+                right[i..i + take].copy_from_slice(&self.right[self.pos..self.pos + take]);
+                self.pos += take;
+                i += take;
+            }
+            while i < frames {
+                while let Some(e) = events.get(next).filter(|e| (e.frame as usize) <= i) {
+                    Self::deliver_event(instrument, e.kind);
+                    next += 1;
+                }
+                let next_event_frame = events
+                    .get(next)
+                    .map(|e| (e.frame as usize).min(frames))
+                    .unwrap_or(frames);
+                let step = (next_event_frame - i).clamp(1, len.min(frames - i));
+                let (l, r) = (&mut left[i..i + step], &mut right[i..i + step]);
+                if let Err(fault) = instrument.render_subblock(l, r) {
+                    self.fault = Some(fault);
+                    self.pos = len;
+                    left[i..frames].fill(0.0);
+                    right[i..frames].fill(0.0);
+                    return Err(fault);
+                }
+                for s in l.iter_mut().chain(r.iter_mut()) {
+                    if !s.is_finite() {
+                        *s = 0.0;
+                    }
+                }
+                i += step;
+            }
+            for e in &events[next..] {
+                Self::deliver_event(instrument, e.kind);
+            }
+            return Ok(());
+        }
+
+        let len = self.len;
+        let mut next = 0;
+        let mut i = 0;
+        while i < frames {
+            if self.pos == len {
+                let horizon = i + len;
+                while let Some(e) = events.get(next).filter(|e| (e.frame as usize) < horizon) {
+                    Self::deliver_event(instrument, e.kind);
+                    next += 1;
+                }
+                let (l, r) = (&mut self.left[..len], &mut self.right[..len]);
+                if let Err(fault) = instrument.render_block(l, r) {
+                    self.fault = Some(fault);
+                    self.pos = len;
+                    left[i..frames].fill(0.0);
+                    right[i..frames].fill(0.0);
+                    return Err(fault);
+                }
+                for s in l.iter_mut().chain(r.iter_mut()) {
+                    if !s.is_finite() {
+                        *s = 0.0;
+                    }
+                }
+                self.pos = 0;
+            }
+            let take = (len - self.pos).min(frames - i);
+            left[i..i + take].copy_from_slice(&self.left[self.pos..self.pos + take]);
+            right[i..i + take].copy_from_slice(&self.right[self.pos..self.pos + take]);
+            self.pos += take;
+            i += take;
+        }
+        for e in &events[next..] {
+            Self::deliver_event(instrument, e.kind);
+        }
+        Ok(())
+    }
+
+    /// Renders `frames` across multiple stereo output buses (`1..=MAX_OUTPUT_BUSES`) while delivering
+    /// sample-stamped [`TimedInstrumentEvent`]s (`WEB_INSTRUMENT_ABI_V2`).
+    pub fn render_multi_bus<I: WebInstrument + ?Sized>(
+        &mut self,
+        instrument: &mut I,
+        events: &[TimedInstrumentEvent],
+        buses: &mut [(&mut [f32], &mut [f32])],
+        frames: usize,
+    ) -> Result<(), InstrumentError> {
+        if buses.is_empty() {
+            return Ok(());
+        }
+        let frames = buses
+            .iter()
+            .fold(frames, |acc, (l, r)| acc.min(l.len()).min(r.len()));
+        if let Some(fault) = self.fault {
+            for (l, r) in buses.iter_mut() {
+                l[..frames].fill(0.0);
+                r[..frames].fill(0.0);
+            }
+            return Err(fault);
+        }
+        let len = self.len;
+        let subblock = instrument.supports_variable_subblocks();
+        let mut scratch_l = [[0.0f32; MAX_BLOCK]; MAX_OUTPUT_BUSES];
+        let mut scratch_r = [[0.0f32; MAX_BLOCK]; MAX_OUTPUT_BUSES];
+        let bus_count = buses.len().min(MAX_OUTPUT_BUSES);
+        let mut next = 0usize;
+        let mut i = 0usize;
+        while i < frames {
+            let step = if subblock {
+                while let Some(e) = events.get(next).filter(|e| (e.frame as usize) <= i) {
+                    Self::deliver_event(instrument, e.kind);
+                    next += 1;
+                }
+                let next_ev = events
+                    .get(next)
+                    .map(|e| (e.frame as usize).min(frames))
+                    .unwrap_or(frames);
+                (next_ev - i).clamp(1, len.min(frames - i))
+            } else {
+                let horizon = i + len;
+                while let Some(e) = events.get(next).filter(|e| (e.frame as usize) < horizon) {
+                    Self::deliver_event(instrument, e.kind);
+                    next += 1;
+                }
+                len
+            };
+
+            let mut tmp: [(&mut [f32], &mut [f32]); MAX_OUTPUT_BUSES] = {
+                let [l0, l1, l2, l3, l4, l5, l6, l7] = &mut scratch_l;
+                let [r0, r1, r2, r3, r4, r5, r6, r7] = &mut scratch_r;
+                [
+                    (&mut l0[..step], &mut r0[..step]),
+                    (&mut l1[..step], &mut r1[..step]),
+                    (&mut l2[..step], &mut r2[..step]),
+                    (&mut l3[..step], &mut r3[..step]),
+                    (&mut l4[..step], &mut r4[..step]),
+                    (&mut l5[..step], &mut r5[..step]),
+                    (&mut l6[..step], &mut r6[..step]),
+                    (&mut l7[..step], &mut r7[..step]),
+                ]
+            };
+            if let Err(fault) = instrument.render_buses(&mut tmp[..bus_count], step) {
+                self.fault = Some(fault);
+                for (l, r) in buses.iter_mut() {
+                    l[i..frames].fill(0.0);
+                    r[i..frames].fill(0.0);
+                }
+                return Err(fault);
+            }
+            let copy_n = step.min(frames - i);
+            for b in 0..bus_count {
+                for s in tmp[b].0[..copy_n]
+                    .iter_mut()
+                    .chain(tmp[b].1[..copy_n].iter_mut())
+                {
+                    if !s.is_finite() {
+                        *s = 0.0;
+                    }
+                }
+                buses[b].0[i..i + copy_n].copy_from_slice(&tmp[b].0[..copy_n]);
+                buses[b].1[i..i + copy_n].copy_from_slice(&tmp[b].1[..copy_n]);
+            }
+            for (l, r) in buses.iter_mut().skip(bus_count) {
+                l[i..i + copy_n].fill(0.0);
+                r[i..i + copy_n].fill(0.0);
+            }
+            i += copy_n;
+        }
+        for e in &events[next..] {
+            Self::deliver_event(instrument, e.kind);
         }
         Ok(())
     }
@@ -493,5 +853,111 @@ mod tests {
     fn all_notes_off_is_controller_123() {
         assert_eq!(Midi::all_notes_off(3).bytes(), [0xB3, 123, 0]);
         assert_eq!(Midi::all_notes_off(19).status, 0xB3);
+    }
+
+    struct V2Synth {
+        sample_rate: u32,
+        max_block: usize,
+        gain: f32,
+        tuning: f32,
+        aux_level: f32,
+    }
+
+    impl WebInstrument for V2Synth {
+        fn block_size(&self) -> usize {
+            32
+        }
+        fn stage_asset(&mut self, _: &str, _: &[u8]) -> Result<(), InstrumentError> {
+            Ok(())
+        }
+        fn refresh_assets(&mut self) {}
+        fn set_polyphony(&mut self, _: u32) {}
+        fn load_preset(&mut self, _: &[u8]) -> Result<(), InstrumentError> {
+            Ok(())
+        }
+        fn midi(&mut self, _: Midi) {}
+        fn render_block(&mut self, l: &mut [f32], r: &mut [f32]) -> Result<(), InstrumentError> {
+            self.render_subblock(l, r)
+        }
+        fn prepare(&mut self, sample_rate: u32, max_block: usize) {
+            self.sample_rate = sample_rate;
+            self.max_block = max_block;
+        }
+        fn set_param(&mut self, id: u32, value: f32) {
+            match id {
+                0 => self.gain = value,
+                1 => self.aux_level = value,
+                _ => {}
+            }
+        }
+        fn note_expression(&mut self, expr: NoteExpression) {
+            if expr.kind == NoteExpressionKind::Tuning {
+                self.tuning = expr.value;
+            }
+        }
+        fn output_buses(&self) -> usize {
+            2
+        }
+        fn supports_variable_subblocks(&self) -> bool {
+            true
+        }
+        fn render_subblock(&mut self, l: &mut [f32], r: &mut [f32]) -> Result<(), InstrumentError> {
+            l.fill(self.gain);
+            r.fill(self.tuning);
+            Ok(())
+        }
+        fn render_buses(
+            &mut self,
+            buses: &mut [(&mut [f32], &mut [f32])],
+            frames: usize,
+        ) -> Result<(), InstrumentError> {
+            if let Some((b0, rest)) = buses.split_first_mut() {
+                self.render_subblock(&mut b0.0[..frames], &mut b0.1[..frames])?;
+                if let Some(b1) = rest.first_mut() {
+                    b1.0[..frames].fill(self.aux_level);
+                    b1.1[..frames].fill(-self.aux_level);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn v2_sample_accurate_subblock_events_and_multi_bus() {
+        assert_eq!(WEB_INSTRUMENT_ABI_V2, 0x4657_4902);
+        let mut s = V2Synth {
+            sample_rate: 0,
+            max_block: 0,
+            gain: 0.25,
+            tuning: 0.0,
+            aux_level: 0.1,
+        };
+        s.prepare(192_000, 128);
+        assert_eq!((s.sample_rate, s.max_block), (192_000, 128));
+
+        let mut adapter = BlockAdapter::for_instrument(&s).unwrap();
+        let (mut l0, mut r0) = ([0.0f32; 64], [0.0f32; 64]);
+        let events = [
+            TimedInstrumentEvent::param(17, 0, 0.75),
+            TimedInstrumentEvent::expression(41, 9, NoteExpressionKind::Tuning, 0.5),
+        ];
+        adapter
+            .render_events(&mut s, &events, &mut l0, &mut r0)
+            .unwrap();
+        // Exact sample-accurate split at frame 17 and frame 41 (not quantized to 32-frame blocks!)
+        assert!(l0[..17].iter().all(|&x| x == 0.25));
+        assert!(l0[17..].iter().all(|&x| x == 0.75));
+        assert!(r0[..41].iter().all(|&x| x == 0.0));
+        assert!(r0[41..].iter().all(|&x| x == 0.5));
+
+        let (mut l1, mut r1) = ([0.0f32; 64], [0.0f32; 64]);
+        let bus_events = [TimedInstrumentEvent::param(10, 1, 0.9)];
+        let mut buses = [(&mut l0[..], &mut r0[..]), (&mut l1[..], &mut r1[..])];
+        adapter
+            .render_multi_bus(&mut s, &bus_events, &mut buses, 64)
+            .unwrap();
+        assert!(l1[..10].iter().all(|&x| (x - 0.1).abs() < 1e-6));
+        assert!(l1[10..].iter().all(|&x| (x - 0.9).abs() < 1e-6));
+        assert!(r1[10..].iter().all(|&x| (x + 0.9).abs() < 1e-6));
     }
 }
