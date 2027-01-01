@@ -6,6 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "Least-privilege capability and RPC authority enforcement for Familiar / Studio panels."
+description = "Least-privilege capability and RPC authority enforcement for Familiar / Lab panels."
 
 [dependencies]
