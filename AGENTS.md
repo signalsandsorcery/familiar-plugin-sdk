@@ -15,9 +15,12 @@ Read [README.md](README.md) first: it says what exists today and what is planned
 ## Before you push
 
 ```sh
-cargo test --locked --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+cargo test --workspace --locked --no-fail-fast
 ```
 
-This repository has no CI yet, so run them yourself before you push.
+These are the commands of [the CI workflow](.github/workflows/ci.yml). It also runs the tests with `--release`, checks the licences, and checks the two ABI crates for `wasm32-unknown-unknown`.
 
 `familiar-leyline-instrument` uses [leyline-audio-graph](https://github.com/signalsandsorcery/leyline-audio-graph) at the commit named in its `Cargo.toml`. Cargo fetches it, so one clone of this repository is enough.
