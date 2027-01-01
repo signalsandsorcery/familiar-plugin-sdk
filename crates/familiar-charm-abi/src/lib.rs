@@ -11,6 +11,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod charms;
+
 /// Current ABI version for interactive charm processors.
 pub const CHARM_ABI_VERSION: u32 = 1;
 
