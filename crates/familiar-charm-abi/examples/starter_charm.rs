@@ -113,7 +113,7 @@ fn main() {
             energy_permille: 500,
             vocal_occupied: false,
         },
-        downbeat_phase_ticks: 480,
+        downbeat_phase_ticks: 3_360,
         ticks_until_cutoff: 3_840,
         vocal_free_window_ticks: 3_840,
         next_drum_transient_ticks: 480,
