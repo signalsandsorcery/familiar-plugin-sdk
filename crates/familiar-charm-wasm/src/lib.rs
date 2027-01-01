@@ -13,7 +13,8 @@
 //!    under a strict `wasmi` instruction-fuel cap. If a third-party charm hits an infinite loop,
 //!    runs out of fuel, or traps mid-block, [`WasmCharmSandbox`] rolls `song_left` and
 //!    `song_right` back to their untouched dry samples and reports `out_of_fuel` to
-//!    [`CharmLoadShedder`] so Stage-4 bypass engages without an audible glitch.
+//!    [`CharmLoadShedder`] so Stage-4 bypass engages. The fuel follows the length of the block, and because fuel is
+//!    not time, the time that the block took counts as well. What is shed fades out over 50 ms.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
@@ -22,11 +23,11 @@ use familiar_charm_abi::wire::{
     encode_sascharm_fixed_header, unpack_charm_output, unpack_sascharm_container,
 };
 use familiar_charm_abi::{
-    CHARM_WASM_EXPORT_PROCESS_BLOCK, CHARM_WASM_EXPORT_SET_QUALITY, CharmLoadShedder,
-    CharmManifest, CharmMaterializationEvent, CharmOutput, CharmPactPolicy, CharmPermissions,
-    CharmPowers, CharmWireIntent, HorizonClockFrame, MAX_CHARM_BLOCK_FRAMES,
-    MAX_CHARM_CPU_BUDGET_PCT, MusicalLookaheadFrame, PactViolation, QualityTier,
-    RuneCharmProcessor, SascharmDescriptor, check_charm_against_pact,
+    CHARM_OUTPUT_CEILING_LINEAR, CHARM_WASM_EXPORT_PROCESS_BLOCK, CHARM_WASM_EXPORT_SET_QUALITY,
+    CharmFuelBudget, CharmLoadShedder, CharmManifest, CharmMaterializationEvent, CharmOutput,
+    CharmPactPolicy, CharmPermissions, CharmPowers, CharmWireIntent, HorizonClockFrame,
+    MAX_CHARM_BLOCK_FRAMES, MAX_CHARM_CPU_BUDGET_PCT, MusicalLookaheadFrame, PactViolation,
+    QualityTier, RuneCharmProcessor, SascharmDescriptor, check_charm_against_pact,
 };
 use wasmi::{
     CompilationMode, Config, Engine, Error as WasmiError, Instance, Linker, Memory, Module, Store,
@@ -39,11 +40,20 @@ const WASM_PAGE_BYTES: usize = 65_536;
 /// Number of dedicated Wasm pages reserved for the host/guest block audio arena (`128 KiB`).
 const HOST_ARENA_PAGES: u64 = 2;
 
-/// Default per-block instruction fuel representing `100%` of the audio callback budget.
+/// Default fuel that a guest burns in a second when its instructions are the slow ones.
 ///
-/// [`MAX_CHARM_CPU_BUDGET_PCT`] (`35%`) of this ceiling corresponds to `87,500` fuel units per
-/// block; exceeding `100%` (`250,000` fuel units) deterministically traps with `OutOfFuel`.
-pub const DEFAULT_BLOCK_FUEL_CEILING: u64 = 250_000;
+/// With it, a block of 64 frames at 48 kHz gets 90,000 units: [`MAX_CHARM_CPU_BUDGET_PCT`] of the callback. A longer
+/// block gets more in proportion, a higher rate less. Most instructions are many times faster than this.
+pub const DEFAULT_FUEL_PER_SECOND: u64 = 192_857_143;
+
+/// Share of a block's fuel above which a charm is asked to do less, so that it is not stopped without a warning.
+const FUEL_WARNING_PCT: u64 = 80;
+
+/// Fuel for the module's `start` function, which runs once, at load time.
+const START_FUEL: u64 = 50_000;
+
+/// Length of every fade, as a part of a second: 50 ms.
+const FADES_PER_SECOND: u32 = 20;
 
 /// Mutable stereo song and additive overlay buffers for a single charm render block.
 pub struct CharmBlockBuffers<'a> {
@@ -80,8 +90,9 @@ const DEEPEST_CALL: &[u8] = &[
 /// Resource limits applied to a sandboxed `.sascharm` instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WasmSandboxLimits {
-    /// Maximum instruction fuel granted to a single `sascharm_process_block_v1` invocation.
-    pub block_fuel_ceiling: u64,
+    /// Fuel that this computer burns in a second at worst. A block gets the fuel of
+    /// [`MAX_CHARM_CPU_BUDGET_PCT`] of its own length ([`CharmFuelBudget::for_block`]).
+    pub fuel_per_second: u64,
     /// Maximum total 64-KiB linear-memory pages allowed (including the 2-page audio I/O arena).
     pub max_memory_pages: u32,
 }
@@ -89,7 +100,7 @@ pub struct WasmSandboxLimits {
 impl Default for WasmSandboxLimits {
     fn default() -> Self {
         Self {
-            block_fuel_ceiling: DEFAULT_BLOCK_FUEL_CEILING,
+            fuel_per_second: DEFAULT_FUEL_PER_SECOND,
             max_memory_pages: DEFAULT_MAX_MEMORY_PAGES,
         }
     }
@@ -172,6 +183,62 @@ pub fn pack_sascharm_v1(
     Ok(out)
 }
 
+/// A stereo pair on its way between the charm's signal and the dry one, so that neither change is a click.
+///
+/// A charm that comes back is faded in. One that is stopped has nothing left to fade out, so the distance it left
+/// between its last sample and the dry one is faded instead.
+struct Rail {
+    /// How much of the charm is heard.
+    wet: f32,
+    /// Distance to the dry signal when the charm was stopped, and how much of it is left.
+    residual: [f32; 2],
+    left: f32,
+    /// The distance at the end of the last block.
+    last: [f32; 2],
+}
+
+impl Rail {
+    const fn new() -> Self {
+        Self {
+            wet: 1.0,
+            residual: [0.0; 2],
+            left: 0.0,
+            last: [0.0; 2],
+        }
+    }
+
+    /// Without the charm (`on` is false), `out` holds the dry signal.
+    fn fade(&mut self, step: f32, on: bool, dry: [&[f32]; 2], out: [&mut [f32]; 2]) {
+        let Some(end) = out[0].len().checked_sub(1) else {
+            return;
+        };
+        if !on && self.wet > 0.0 {
+            self.residual = self.last;
+            self.left = 1.0;
+            self.wet = 0.0;
+        }
+        let moving = self.left > 0.0 || (on && self.wet < 1.0);
+        for (side, (dry, out)) in dry.into_iter().zip(out).enumerate() {
+            if moving {
+                let (mut wet, mut left) = (self.wet, self.left);
+                for (&dry, out) in dry.iter().zip(out.iter_mut()) {
+                    if on {
+                        wet = (wet + step).min(1.0);
+                    }
+                    left = (left - step).max(0.0);
+                    let most = CHARM_OUTPUT_CEILING_LINEAR.max(dry.abs());
+                    let mixed = dry + (*out - dry) * wet + self.residual[side] * left;
+                    *out = mixed.clamp(-most, most);
+                }
+                if side == 1 {
+                    (self.wet, self.left) = (wet, left);
+                }
+            }
+            self.last[side] = out[end] - dry[end];
+        }
+    }
+}
+
 type ProcessBlockFn = TypedFunc<(i32, i32, i32, i32, i32, i32), i64>;
 type SetQualityFn = TypedFunc<i32, ()>;
 
@@ -202,6 +269,8 @@ pub struct WasmCharmSandbox {
     arena_base: usize,
     dry_backup_left: Box<[f32; MAX_CHARM_BLOCK_FRAMES]>,
     dry_backup_right: Box<[f32; MAX_CHARM_BLOCK_FRAMES]>,
+    song_rail: Rail,
+    overlay_rail: Rail,
     last_block_cpu_pct: u16,
     last_block_out_of_fuel: bool,
     last_block_trapped: bool,
@@ -280,9 +349,7 @@ impl WasmCharmSandbox {
         );
         store.limiter(|state| &mut state.limits);
         // Grant bounded startup fuel in case the module has a Wasm `start` section.
-        store
-            .set_fuel(limits.block_fuel_ceiling.min(50_000))
-            .map_err(WasmCharmError::Wasmi)?;
+        store.set_fuel(START_FUEL).map_err(WasmCharmError::Wasmi)?;
 
         let linker = <Linker<SandboxHostState>>::new(&engine);
         let instance = linker
@@ -346,6 +413,8 @@ impl WasmCharmSandbox {
             arena_base,
             dry_backup_left: Box::new([0.0; MAX_CHARM_BLOCK_FRAMES]),
             dry_backup_right: Box::new([0.0; MAX_CHARM_BLOCK_FRAMES]),
+            song_rail: Rail::new(),
+            overlay_rail: Rail::new(),
             last_block_cpu_pct: 0,
             last_block_out_of_fuel: false,
             last_block_trapped: false,
@@ -364,7 +433,9 @@ impl WasmCharmSandbox {
         }
     }
 
-    /// Estimated CPU share (`0..=1000`, where `35` = `35%` of callback budget) consumed by the last block.
+    /// What the last block cost, in percent of the callback (`0..=1000`): above [`MAX_CHARM_CPU_BUDGET_PCT`] it is too
+    /// much. It is the block's fuel, counted so that four fifths of the allowance are at that limit, or after
+    /// [`WasmCharmSandbox::process_guarded_block`] the time the block took, whichever is more.
     #[must_use]
     pub const fn last_block_cpu_pct(&self) -> u16 {
         self.last_block_cpu_pct
@@ -382,14 +453,21 @@ impl WasmCharmSandbox {
         self.last_block_trapped
     }
 
-    /// Runs a single horizon block and feeds fuel/trap telemetry + non-finite/ceiling protection
-    /// directly into `shedder`, guaranteeing uninterrupted base audio.
+    /// Runs a single horizon block for `shedder`: what it cost in fuel and in time, and whether it failed.
+    ///
+    /// `clock` gives the time in nanoseconds and never goes back. Fuel is not time: a few instructions take many times
+    /// longer than the rest. A host without a clock in its callback may give the time of the audio, and then fuel
+    /// alone counts.
+    ///
+    /// The song goes on whatever happens. A charm that is stopped, switched off or loses its overlay fades out over
+    /// 50 ms, and one that comes back fades in, as long as the host calls this for every block, those of a charm that
+    /// is switched off too.
     pub fn process_guarded_block(
         &mut self,
         shedder: &mut CharmLoadShedder,
         horizon: &HorizonClockFrame,
         buffers: CharmBlockBuffers<'_>,
-        now_ns: u64,
+        mut clock: impl FnMut() -> u64,
     ) -> (CharmOutput, CharmWireIntent, CharmMaterializationEvent) {
         let CharmBlockBuffers {
             song_left,
@@ -397,101 +475,119 @@ impl WasmCharmSandbox {
             overlay_left,
             overlay_right,
         } = buffers;
-        if !shedder.is_enabled() {
-            return (
-                CharmOutput::default(),
-                CharmWireIntent::None,
-                CharmMaterializationEvent::None,
-            );
-        }
-        if shedder.snapshot().quality_tier == QualityTier::BypassDsp {
-            // This block stays dry; a charm that was shed for load may run again from the next.
-            shedder.observe_bypassed_block(now_ns);
-            return (
-                CharmOutput::default(),
-                CharmWireIntent::None,
-                CharmMaterializationEvent::None,
-            );
-        }
-
         let frames = song_left
             .len()
             .min(song_right.len())
             .min(overlay_left.len())
             .min(overlay_right.len())
             .min(MAX_CHARM_BLOCK_FRAMES);
+        let song_left = &mut song_left[..frames];
+        let song_right = &mut song_right[..frames];
+        let overlay_left = &mut overlay_left[..frames];
+        let overlay_right = &mut overlay_right[..frames];
+        self.dry_backup_left[..frames].copy_from_slice(song_left);
+        self.dry_backup_right[..frames].copy_from_slice(song_right);
 
-        let result = self.process_horizon_block(
-            horizon,
-            &mut song_left[..frames],
-            &mut song_right[..frames],
-            &mut overlay_left[..frames],
-            &mut overlay_right[..frames],
-        );
-
-        let new_tier = shedder.observe_block(
-            self.last_block_cpu_pct,
-            self.last_block_out_of_fuel,
-            self.last_block_trapped && !self.last_block_out_of_fuel,
-            now_ns,
-        );
-        self.set_quality(new_tier);
-
-        if new_tier == QualityTier::BypassDsp {
-            song_left[..frames].copy_from_slice(&self.dry_backup_left[..frames]);
-            song_right[..frames].copy_from_slice(&self.dry_backup_right[..frames]);
-            overlay_left[..frames].fill(0.0);
-            overlay_right[..frames].fill(0.0);
-            return (
-                CharmOutput::default(),
-                CharmWireIntent::None,
-                CharmMaterializationEvent::None,
-            );
+        let begun = clock();
+        let mut result = nothing();
+        let mut heard = false;
+        if shedder.is_enabled() {
+            if shedder.snapshot().quality_tier == QualityTier::BypassDsp {
+                // This block stays dry; a charm that was shed for load may run again from the next.
+                shedder.observe_bypassed_block(begun);
+            } else {
+                result = self.process_horizon_block(
+                    horizon,
+                    song_left,
+                    song_right,
+                    overlay_left,
+                    overlay_right,
+                );
+                let now = clock();
+                let took = u128::from(now.saturating_sub(begun)) * 100;
+                let period = u128::from(self.budget(horizon, frames).block_duration_ns.max(1));
+                let elapsed_pct = (took / period).min(1000) as u16;
+                self.last_block_cpu_pct = self.last_block_cpu_pct.max(elapsed_pct);
+                let tier = shedder.observe_block(
+                    self.last_block_cpu_pct,
+                    self.last_block_out_of_fuel,
+                    self.last_block_trapped && !self.last_block_out_of_fuel,
+                    now,
+                );
+                // The overlay is added to the song later, so a bad sample in it is as loud as one in the song. Its
+                // dry signal is silence.
+                let silence = &[0.0; MAX_CHARM_BLOCK_FRAMES][..frames];
+                heard = tier != QualityTier::BypassDsp
+                    && shedder.sanitize_and_guard_output(
+                        &self.dry_backup_left[..frames],
+                        &self.dry_backup_right[..frames],
+                        song_left,
+                        song_right,
+                        now,
+                    )
+                    && shedder.sanitize_and_guard_output(
+                        silence,
+                        silence,
+                        overlay_left,
+                        overlay_right,
+                        now,
+                    );
+                self.set_quality(shedder.snapshot().quality_tier);
+            }
         }
-
-        let finite = shedder.sanitize_and_guard_output(
+        if !heard {
+            song_left.copy_from_slice(&self.dry_backup_left[..frames]);
+            song_right.copy_from_slice(&self.dry_backup_right[..frames]);
+            result = nothing();
+        }
+        let overlay_heard = heard && shedder.snapshot().quality_tier != QualityTier::ShedOverlays;
+        if !overlay_heard {
+            overlay_left.fill(0.0);
+            overlay_right.fill(0.0);
+        }
+        let step = FADES_PER_SECOND as f32 / rate_of(horizon) as f32;
+        let dry = [
             &self.dry_backup_left[..frames],
             &self.dry_backup_right[..frames],
-            &mut song_left[..frames],
-            &mut song_right[..frames],
-            now_ns,
-        );
-        if !finite {
-            overlay_left[..frames].fill(0.0);
-            overlay_right[..frames].fill(0.0);
-            self.set_quality(QualityTier::BypassDsp);
-            return (
-                CharmOutput::default(),
-                CharmWireIntent::None,
-                CharmMaterializationEvent::None,
-            );
-        }
-        // The overlay is added to the song later, so a bad sample in it is as loud as one in the song. Its dry
-        // signal is silence.
+        ];
+        self.song_rail
+            .fade(step, heard, dry, [song_left, song_right]);
         let silence = &[0.0; MAX_CHARM_BLOCK_FRAMES][..frames];
-        let finite = shedder.sanitize_and_guard_output(
-            silence,
-            silence,
-            &mut overlay_left[..frames],
-            &mut overlay_right[..frames],
-            now_ns,
+        self.overlay_rail.fade(
+            step,
+            overlay_heard,
+            [silence, silence],
+            [overlay_left, overlay_right],
         );
-        if !finite {
-            song_left[..frames].copy_from_slice(&self.dry_backup_left[..frames]);
-            song_right[..frames].copy_from_slice(&self.dry_backup_right[..frames]);
-            self.set_quality(QualityTier::BypassDsp);
-            return (
-                CharmOutput::default(),
-                CharmWireIntent::None,
-                CharmMaterializationEvent::None,
-            );
-        }
-        if new_tier == QualityTier::ShedOverlays {
-            overlay_left[..frames].fill(0.0);
-            overlay_right[..frames].fill(0.0);
-        }
         result
     }
+
+    /// What a block of `frames` may burn.
+    fn budget(&self, horizon: &HorizonClockFrame, frames: usize) -> CharmFuelBudget {
+        CharmFuelBudget::for_block(
+            rate_of(horizon),
+            frames,
+            self.limits.fuel_per_second,
+            MAX_CHARM_CPU_BUDGET_PCT,
+        )
+    }
+}
+
+/// A frame without a sample rate is taken as 48 kHz.
+const fn rate_of(horizon: &HorizonClockFrame) -> u32 {
+    match horizon.lookahead.sample_rate_hz {
+        0 => 48_000,
+        rate => rate,
+    }
+}
+
+/// What a charm says that did not run.
+fn nothing() -> (CharmOutput, CharmWireIntent, CharmMaterializationEvent) {
+    (
+        CharmOutput::default(),
+        CharmWireIntent::None,
+        CharmMaterializationEvent::None,
+    )
 }
 
 fn write_f32_slice_le(dst: &mut [u8], src: &[f32]) {
@@ -515,6 +611,10 @@ impl RuneCharmProcessor for WasmCharmSandbox {
             powers: self.powers,
             permissions: self.permissions,
         }
+    }
+
+    fn failed(&self) -> bool {
+        self.last_block_trapped
     }
 
     fn set_quality(&mut self, tier: QualityTier) {
@@ -605,7 +705,7 @@ impl RuneCharmProcessor for WasmCharmSandbox {
             mem[ov_r_off..arena_end].fill(0);
         }
 
-        let ceiling = self.limits.block_fuel_ceiling.max(1);
+        let ceiling = self.budget(horizon, frames).max_fuel_per_block.max(1);
         let _ = self.store.set_fuel(ceiling);
 
         let call_res = self.process_fn.call(
@@ -622,9 +722,11 @@ impl RuneCharmProcessor for WasmCharmSandbox {
 
         let remaining = self.store.get_fuel().unwrap_or(0);
         let consumed = ceiling.saturating_sub(remaining);
-        // Scale fuel consumption so `ceiling` maps to 100% of the charm's permitted callback slice
-        // (`MAX_CHARM_CPU_BUDGET_PCT` = 35% when `consumed == ceiling * 35 / 100`).
-        self.last_block_cpu_pct = ((consumed.saturating_mul(100)) / ceiling).min(1000) as u16;
+        // Rounded up: one unit above the warning is above the budget.
+        let warning = u128::from(ceiling) * u128::from(FUEL_WARNING_PCT);
+        self.last_block_cpu_pct =
+            (u128::from(consumed) * 100 * u128::from(MAX_CHARM_CPU_BUDGET_PCT)).div_ceil(warning)
+                as u16;
 
         match call_res {
             Ok(raw_out) => {
@@ -654,16 +756,12 @@ impl RuneCharmProcessor for WasmCharmSandbox {
                 } else {
                     CharmWireIntent::None
                 };
-                let _ = MAX_CHARM_CPU_BUDGET_PCT;
                 (out, intent, CharmMaterializationEvent::None)
             }
             Err(err) => {
                 let is_fuel = err.as_trap_code() == Some(TrapCode::OutOfFuel);
                 self.last_block_out_of_fuel = is_fuel;
                 self.last_block_trapped = true;
-                if is_fuel {
-                    self.last_block_cpu_pct = 100;
-                }
                 // Roll dry buffers back bit-for-bit so partial guest writes never leak to speakers.
                 song_left[..frames].copy_from_slice(&self.dry_backup_left[..frames]);
                 song_right[..frames].copy_from_slice(&self.dry_backup_right[..frames]);
@@ -786,7 +884,7 @@ mod tests {
                 overlay_left: &mut ov_l,
                 overlay_right: &mut ov_r,
             },
-            1_000_000,
+            || 1_000_000,
         );
 
         assert!(out.vote.request_stay);
@@ -819,8 +917,8 @@ mod tests {
             &container,
             &CharmPactPolicy::default(),
             WasmSandboxLimits {
-                block_fuel_ceiling: 10_000,
                 max_memory_pages: 8,
+                ..WasmSandboxLimits::default()
             },
         )
         .expect("sandbox instantiates");
@@ -842,7 +940,7 @@ mod tests {
                 overlay_left: &mut ov_l,
                 overlay_right: &mut ov_r,
             },
-            2_000_000,
+            || 2_000_000,
         );
 
         assert!(sandbox.last_block_out_of_fuel());
@@ -933,8 +1031,8 @@ mod tests {
             &container,
             &CharmPactPolicy::default(),
             WasmSandboxLimits {
-                block_fuel_ceiling: 50_000,
                 max_memory_pages: 8,
+                ..WasmSandboxLimits::default()
             },
         )
         .expect("instantiates within 8-page ceiling");

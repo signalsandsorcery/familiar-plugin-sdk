@@ -780,6 +780,13 @@ pub trait RuneCharmProcessor {
     /// Notifies the charm of a quality tier transition before rendering.
     fn set_quality(&mut self, tier: QualityTier);
 
+    /// Whether the last block failed: the charm stopped in the middle of it, and the buffers hold the dry song and a
+    /// silent overlay. A host fades out what was heard before and does not call the charm again until it is switched
+    /// off and on. Only a charm in a sandbox can fail and still answer.
+    fn failed(&self) -> bool {
+        false
+    }
+
     /// Renders processed song audio and optional additive overlay audio in-place.
     ///
     /// Implementations must never allocate, lock, block, or perform I/O.
