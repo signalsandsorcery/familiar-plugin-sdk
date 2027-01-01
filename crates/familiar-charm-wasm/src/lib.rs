@@ -135,8 +135,8 @@ pub enum WasmCharmError {
 impl core::fmt::Display for WasmCharmError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Wire(e) => write!(f, "invalid .sascharm container: {e:?}"),
-            Self::Pact(v) => write!(f, "charm refused by artist pact policy: {v:?}"),
+            Self::Wire(e) => write!(f, "invalid .sascharm container: {e}"),
+            Self::Pact(v) => write!(f, "charm refused by artist pact policy: {v}"),
             Self::ForbiddenImport { module, name } => {
                 write!(f, "forbidden Wasm import `{module}::{name}` on audio plane")
             }

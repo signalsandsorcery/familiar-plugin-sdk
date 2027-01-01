@@ -33,6 +33,34 @@ pub enum SascharmWireError {
     InvalidWasmMagic,
 }
 
+impl core::fmt::Display for SascharmWireError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Truncated => {
+                f.write_str("the file ends too early. Get a complete copy or pack the charm again")
+            }
+            Self::InvalidMagic => {
+                f.write_str("this is not a .sascharm file: it does not start with `SCHM`")
+            }
+            Self::UnsupportedContainerVersion(version) => write!(
+                f,
+                "the .sascharm file has version {version} and this reader knows \
+                 {SASCHARM_CONTAINER_VERSION}. Pack the charm for that version"
+            ),
+            Self::InvalidIdentity => write!(
+                f,
+                "the charm's `id` and `name` must be UTF-8 and at most \
+                 {MAX_CHARM_IDENTITY_BYTES} bytes each"
+            ),
+            Self::InvalidWasmMagic => f.write_str(
+                "the charm's program is not a WebAssembly module: it does not start with `\\0asm`",
+            ),
+        }
+    }
+}
+
+impl core::error::Error for SascharmWireError {}
+
 /// Encodes a [`HorizonClockFrame`] into a fixed 72-byte little-endian buffer for Wasm linear memory.
 ///
 /// Layout (all integers little-endian):

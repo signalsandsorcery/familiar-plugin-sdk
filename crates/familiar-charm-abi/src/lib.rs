@@ -187,6 +187,61 @@ pub enum ManifestError {
     ForbiddenPermission(&'static str),
 }
 
+impl core::fmt::Display for ManifestError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::AbiVersionMismatch { found, expected } => write!(
+                f,
+                "the charm is built for ABI version {found} and this host needs {expected}. \
+                 Build the charm against the host's version of familiar-charm-abi"
+            ),
+            Self::EmptyIdentity => f.write_str(
+                "the charm's manifest has an empty `id` or `name`. Give both at least one letter",
+            ),
+            Self::ForbiddenPermission(permission) => write!(
+                f,
+                "the charm asks for the permission `{permission}`, which no charm gets. \
+                 Set it to false in the manifest"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for ManifestError {}
+
+impl core::fmt::Display for PactViolation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidManifest(error) => write!(f, "{error}"),
+            Self::TooManyMacros(count) => {
+                write!(f, "the charm has {count} macro dials. Use at most 4")
+            }
+            Self::ForbiddenRoleReplacement(mask) => write!(
+                f,
+                "the song does not let a charm replace the stem roles in the mask {mask:#010b}. \
+                 Take them out of `replaced_roles_mask`"
+            ),
+            Self::HarmonyLocked => f.write_str(
+                "the song's harmony is locked. Use a charm that does not set `modifies_harmony`",
+            ),
+            Self::TraversalSteeringDisallowed => f.write_str(
+                "the song does not let a charm steer it. \
+                 Use a charm without the power `traversal_steering`",
+            ),
+            Self::OverlayAudioDisallowed => f.write_str(
+                "the song does not let a charm add sound. \
+                 Use a charm without the power `overlay_audio`",
+            ),
+            Self::MasterProcessingDisallowed => f.write_str(
+                "the song does not let a charm change the whole mix. \
+                 Use a charm without the power `master_fx`",
+            ),
+        }
+    }
+}
+
+impl core::error::Error for PactViolation {}
+
 /// Validates a charm manifest against ABI version and least-privilege rules.
 pub fn validate_charm_manifest(manifest: &CharmManifest<'_>) -> Result<(), ManifestError> {
     if manifest.abi_version != CHARM_ABI_VERSION {
@@ -839,6 +894,29 @@ pub trait RuneCharmProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    extern crate std;
+
+    #[test]
+    fn a_refusal_says_what_to_do_and_is_an_error() {
+        use std::string::ToString;
+
+        let manifest = ManifestError::ForbiddenPermission("network");
+        let error: &dyn core::error::Error = &PactViolation::InvalidManifest(manifest);
+        assert_eq!(
+            error.to_string(),
+            "the charm asks for the permission `network`, which no charm gets. \
+             Set it to false in the manifest"
+        );
+        assert!(
+            PactViolation::ForbiddenRoleReplacement(0b101)
+                .to_string()
+                .contains("mask 0b00000101.")
+        );
+        let wire: &dyn core::error::Error =
+            &wire::SascharmWireError::UnsupportedContainerVersion(9);
+        assert!(wire.to_string().contains("version 9"));
+    }
 
     fn base_manifest() -> CharmManifest<'static> {
         CharmManifest {
