@@ -11,9 +11,10 @@ use crate::{
     RuneCharmProcessor, SascharmDescriptor, WayfinderVote, rational_ticks_to_frames,
 };
 
-/// Fixed ring length per channel (`8,192` frames at 2x decimated rate covers up to ~341 ms at 48 kHz
-/// while keeping struct footprint at `64 KiB` with zero heap allocation).
-const DUB_RING_FRAMES: usize = 8_192;
+/// Fixed ring length per channel (`24,576` frames at 2x decimated rate covers up to `1,024 ms` at
+/// `48 kHz` — true dotted-eighth down to `44 BPM` — while keeping struct footprint at `192 KiB`
+/// with zero heap allocation).
+const DUB_RING_FRAMES: usize = 24_576;
 
 /// Zero-allocation tempo-synced dotted-eighth dub echo charm (`org.runepact.charm.pocket-dub`).
 #[derive(Clone, Debug)]
@@ -110,16 +111,27 @@ impl RuneCharmProcessor for PocketDubCharm {
         if self.tier == QualityTier::BypassDsp {
             return CharmOutput::default();
         }
-        // Dotted eighth = 3/4 of a quarter note.
-        let dotted_eighth_ticks = (u64::from(frame.ticks_per_quarter.max(4)) * 3) / 4;
-        let full_delay_frames = rational_ticks_to_frames(
-            dotted_eighth_ticks,
-            frame.ticks_per_quarter.max(1),
-            frame.milli_bpm.max(1_000),
-            frame.sample_rate_hz.max(8_000),
-        ) as usize;
-        // 2x decimated tape ring index clamped safely inside [16, DUB_RING_FRAMES - 1].
-        let tap_steps = (full_delay_frames / 2).clamp(16, DUB_RING_FRAMES - 1);
+        // Pick the longest beat-locked subdivision that fits inside the 2x decimated tape ring:
+        // dotted eighth (3/4 beat), eighth (1/2 beat), or sixteenth (1/4 beat), so slow tempos or
+        // high sample rates (96/192 kHz) stay locked to the grid instead of clamping off-beat.
+        let tpq = u64::from(frame.ticks_per_quarter.max(4));
+        let max_steps = DUB_RING_FRAMES - 1;
+        let mut chosen_steps = max_steps;
+        for numer in [3u64, 2, 1] {
+            let sub_ticks = (tpq * numer) / 4;
+            let full_delay_frames = rational_ticks_to_frames(
+                sub_ticks,
+                frame.ticks_per_quarter.max(1),
+                frame.milli_bpm.max(1_000),
+                frame.sample_rate_hz.max(8_000),
+            ) as usize;
+            let steps = full_delay_frames / 2;
+            if steps <= max_steps {
+                chosen_steps = steps;
+                break;
+            }
+        }
+        let tap_steps = chosen_steps.clamp(16, max_steps);
         let fb_scale = if self.tier == QualityTier::Full {
             self.feedback
         } else {
@@ -385,5 +397,42 @@ mod tests {
                 .chain(r.iter())
                 .all(|s| s.is_finite() && s.abs() <= CHARM_OUTPUT_CEILING_LINEAR)
         );
+    }
+
+    fn first_echo_frame(milli_bpm: u32, sample_rate_hz: u32) -> usize {
+        let mut dub = PocketDubCharm::new();
+        let mut lookahead = sample_horizon(0, false).lookahead;
+        lookahead.milli_bpm = milli_bpm;
+        lookahead.sample_rate_hz = sample_rate_hz;
+
+        let mut ov_l = [0.0f32; 128];
+        let mut ov_r = [0.0f32; 128];
+        for block in 0..500 {
+            let mut l = [0.0f32; 128];
+            let mut r = [0.0f32; 128];
+            if block == 0 {
+                l[0] = 1.0;
+            }
+            dub.process_block(&lookahead, &mut l, &mut r, &mut ov_l, &mut ov_r);
+            for (i, &sample) in l.iter().enumerate() {
+                let frame_idx = block * 128 + i;
+                if frame_idx > 0 && sample.abs() > 0.01 {
+                    return frame_idx;
+                }
+            }
+        }
+        panic!("no echo detected");
+    }
+
+    #[test]
+    fn pocket_dub_locks_to_dotted_eighth_down_to_44_bpm_and_steps_to_eighth_at_high_rate() {
+        // 2x decimated ZOH tape ring holds each tap across frames [2*steps - 1, 2*steps].
+        // 120 BPM @ 48 kHz: dotted eighth = 375 ms = 18,000 frames.
+        assert!((17_999..=18_000).contains(&first_echo_frame(120_000, 48_000)));
+        // 90 BPM @ 48 kHz: dotted eighth = 500 ms = 24,000 frames (previously clamped to 341 ms!).
+        assert!((23_999..=24_000).contains(&first_echo_frame(90_000, 48_000)));
+        // 60 BPM @ 96 kHz: dotted eighth (72,000 frames) exceeds 49,150-frame decimated ring,
+        // so it steps down cleanly to an on-beat eighth note (500 ms = 48,000 frames).
+        assert!((47_999..=48_000).contains(&first_echo_frame(60_000, 96_000)));
     }
 }
