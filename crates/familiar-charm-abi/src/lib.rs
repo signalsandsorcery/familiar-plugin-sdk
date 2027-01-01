@@ -548,8 +548,12 @@ pub struct CharmStatusSnapshot {
     pub protected_blocks: u64,
 }
 
+/// Clean `QualityTier::Full` duration (`60 s`) after which exponential bypass backoff resets to `10 s`.
+pub const CHARM_STRIKE_RESET_NS: u64 = 60_000_000_000;
+
 /// Zero-allocation 4-stage load-shedding guard with zero-wet disabled startup, instant demotion,
-/// 10-second anti-flutter promotion cooldown, non-finite sample scrubbing, and `-0.3 dBTP` limiting.
+/// 10-second anti-flutter promotion cooldown (doubling on repeated hard-fault stalls up to `320 s`
+/// and resetting after `60 s` of clean `Full` operation), non-finite sample scrubbing, and `-0.3 dBTP` limiting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CharmLoadShedder {
     enabled: bool,
@@ -559,6 +563,8 @@ pub struct CharmLoadShedder {
     protected_blocks: u64,
     last_tier_change_ns: u64,
     promotion_cooldown_ns: u64,
+    bypass_strikes: u8,
+    clean_full_since_ns: u64,
 }
 
 impl CharmLoadShedder {
@@ -574,6 +580,8 @@ impl CharmLoadShedder {
             protected_blocks: 0,
             last_tier_change_ns: 0,
             promotion_cooldown_ns: CHARM_PROMOTION_COOLDOWN_NS,
+            bypass_strikes: 0,
+            clean_full_since_ns: 0,
         }
     }
 
@@ -587,8 +595,34 @@ impl CharmLoadShedder {
     }
 
     /// Enables or bypasses charm processing (`Original Mix` toggle).
+    ///
+    /// Re-enabling after a manual bypass resets accumulated fault strikes.
     pub fn set_enabled(&mut self, enabled: bool) {
+        if enabled && !self.enabled {
+            self.reset_strikes();
+        }
         self.enabled = enabled;
+    }
+
+    /// Resets accumulated hard-fault backoff strikes (e.g. when loading a new charm).
+    pub fn reset_strikes(&mut self) {
+        self.bypass_strikes = 0;
+        self.promotion_cooldown_ns = CHARM_PROMOTION_COOLDOWN_NS;
+    }
+
+    /// Current anti-flutter promotion cooldown in nanoseconds (`10 s`, doubling on repeated bypass faults).
+    #[must_use]
+    pub const fn promotion_cooldown_ns(&self) -> u64 {
+        self.promotion_cooldown_ns
+    }
+
+    fn record_hard_bypass(&mut self, reason: ShedReason, now_ns: u64) {
+        self.tier = QualityTier::BypassDsp;
+        self.shed_reason = Some(reason);
+        self.last_tier_change_ns = now_ns;
+        self.bypass_strikes = self.bypass_strikes.saturating_add(1);
+        let shift = u32::from(self.bypass_strikes.saturating_sub(1).min(5));
+        self.promotion_cooldown_ns = CHARM_PROMOTION_COOLDOWN_NS << shift;
     }
 
     /// Returns `true` when charm processing is enabled (false = `ORIGINAL MIX` dry passthrough).
@@ -621,17 +655,16 @@ impl CharmLoadShedder {
             ((u32::from(self.ewma_cpu_pct) * 7 + u32::from(block_cpu_pct)) / 8).min(1000) as u16;
 
         if out_of_fuel {
-            self.tier = QualityTier::BypassDsp;
-            self.shed_reason = Some(ShedReason::OutOfFuel);
-            self.last_tier_change_ns = now_ns;
+            self.record_hard_bypass(ShedReason::OutOfFuel, now_ns);
         } else if missed_lookahead || block_cpu_pct >= 100 {
-            self.tier = QualityTier::BypassDsp;
-            self.shed_reason = Some(if missed_lookahead {
-                ShedReason::MissedLookahead
-            } else {
-                ShedReason::CpuBudget
-            });
-            self.last_tier_change_ns = now_ns;
+            self.record_hard_bypass(
+                if missed_lookahead {
+                    ShedReason::MissedLookahead
+                } else {
+                    ShedReason::CpuBudget
+                },
+                now_ns,
+            );
         } else if block_cpu_pct > u16::from(MAX_CHARM_CPU_BUDGET_PCT) {
             let next = self.tier.demote_one();
             if next != self.tier {
@@ -639,15 +672,22 @@ impl CharmLoadShedder {
                 self.shed_reason = Some(ShedReason::CpuBudget);
                 self.last_tier_change_ns = now_ns;
             }
-        } else if block_cpu_pct <= 20
-            && self.tier != QualityTier::Full
-            && now_ns.saturating_sub(self.last_tier_change_ns) >= self.promotion_cooldown_ns
-        {
-            self.tier = self.tier.promote_one();
-            if self.tier == QualityTier::Full {
-                self.shed_reason = None;
+        } else if block_cpu_pct <= 20 {
+            if self.tier != QualityTier::Full
+                && now_ns.saturating_sub(self.last_tier_change_ns) >= self.promotion_cooldown_ns
+            {
+                self.tier = self.tier.promote_one();
+                if self.tier == QualityTier::Full {
+                    self.shed_reason = None;
+                    self.clean_full_since_ns = now_ns;
+                }
+                self.last_tier_change_ns = now_ns;
+            } else if self.tier == QualityTier::Full
+                && self.bypass_strikes > 0
+                && now_ns.saturating_sub(self.clean_full_since_ns) >= CHARM_STRIKE_RESET_NS
+            {
+                self.reset_strikes();
             }
-            self.last_tier_change_ns = now_ns;
         }
 
         if matches!(
@@ -684,10 +724,8 @@ impl CharmLoadShedder {
         if saw_non_finite {
             out_left[..len].copy_from_slice(&dry_left[..len]);
             out_right[..len].copy_from_slice(&dry_right[..len]);
-            self.tier = QualityTier::BypassDsp;
-            self.shed_reason = Some(ShedReason::NonFiniteOutput);
+            self.record_hard_bypass(ShedReason::NonFiniteOutput, now_ns);
             self.protected_blocks = self.protected_blocks.saturating_add(1);
-            self.last_tier_change_ns = now_ns;
             return false;
         }
         for i in 0..len {
@@ -940,5 +978,71 @@ mod tests {
             shedder.snapshot().shed_reason,
             Some(ShedReason::NonFiniteOutput)
         );
+    }
+
+    #[test]
+    fn repeated_stalls_back_off_exponentially_and_reset_after_clean_minute() {
+        let mut shedder = CharmLoadShedder::new_enabled();
+        let mut now = 1_000_000_000u64;
+
+        // 1st stall -> 10s cooldown.
+        assert_eq!(
+            shedder.observe_block(120, false, true, now),
+            QualityTier::BypassDsp
+        );
+        assert_eq!(shedder.promotion_cooldown_ns(), 10_000_000_000);
+
+        // 2nd stall -> 20s cooldown.
+        now += 10_500_000_000;
+        assert_eq!(
+            shedder.observe_block(5, false, false, now),
+            QualityTier::ShedOverlays
+        );
+        now += 1_000_000;
+        assert_eq!(
+            shedder.observe_block(150, false, true, now),
+            QualityTier::BypassDsp
+        );
+        assert_eq!(shedder.promotion_cooldown_ns(), 20_000_000_000);
+
+        // At +15s (< 20s), still held in BypassDsp!
+        assert_eq!(
+            shedder.observe_block(5, false, false, now + 15_000_000_000),
+            QualityTier::BypassDsp
+        );
+
+        // 3rd stall -> 40s cooldown.
+        now += 21_000_000_000;
+        assert_eq!(
+            shedder.observe_block(150, true, false, now),
+            QualityTier::BypassDsp
+        );
+        assert_eq!(shedder.promotion_cooldown_ns(), 40_000_000_000);
+
+        // Recover step-by-step (3 steps * 40s) back to Full, then run clean for 60s -> resets to 10s.
+        for expected in [
+            QualityTier::ShedOverlays,
+            QualityTier::Reduced,
+            QualityTier::Full,
+        ] {
+            now += 40_500_000_000;
+            assert_eq!(shedder.observe_block(5, false, false, now), expected);
+        }
+        assert_eq!(shedder.promotion_cooldown_ns(), 40_000_000_000);
+
+        // 30s clean at Full: not yet reset.
+        assert_eq!(
+            shedder.observe_block(5, false, false, now + 30_000_000_000),
+            QualityTier::Full
+        );
+        assert_eq!(shedder.promotion_cooldown_ns(), 40_000_000_000);
+
+        // 60s clean at Full: strike counter resets back to 10s!
+        now += 60_500_000_000;
+        assert_eq!(
+            shedder.observe_block(5, false, false, now),
+            QualityTier::Full
+        );
+        assert_eq!(shedder.promotion_cooldown_ns(), 10_000_000_000);
     }
 }
