@@ -6,14 +6,10 @@ use familiar_charm_abi::{
     QualityTier, SascharmDescriptor, ShedReason,
 };
 use familiar_charm_wasm::{CharmBlockBuffers, WasmCharmSandbox, WasmSandboxLimits};
-use runecraft_rt::alloc_guard::{GuardedAlloc, allocation_count};
-use std::sync::Mutex;
+use runecraft_rt::alloc_guard::{GuardedAlloc, RealtimeScope, prime_thread};
 
 #[global_allocator]
 static COUNTING: GuardedAlloc = GuardedAlloc;
-
-/// The allocation count is the process's, so these tests take turns.
-static TURN: Mutex<()> = Mutex::new(());
 
 const FRAMES: usize = 128;
 const BLOCK_NS: u64 = 2_666_667;
@@ -114,24 +110,27 @@ impl Player {
         self.overlay = [[0.0; FRAMES]; 2];
         let [song_left, song_right] = &mut self.song;
         let [overlay_left, overlay_right] = &mut self.overlay;
-        charm.process_guarded_block(
-            &mut self.shedder,
-            &frame,
-            CharmBlockBuffers {
-                song_left,
-                song_right,
-                overlay_left,
-                overlay_right,
-            },
-            now_ns,
-        );
+        prime_thread();
+        {
+            let _rt = RealtimeScope::enter();
+            charm.process_guarded_block(
+                &mut self.shedder,
+                &frame,
+                CharmBlockBuffers {
+                    song_left,
+                    song_right,
+                    overlay_left,
+                    overlay_right,
+                },
+                now_ns,
+            );
+        }
         self.shedder.snapshot().quality_tier
     }
 }
 
 #[test]
 fn no_block_allocates_whatever_the_guest_does_not_even_the_first() {
-    let _turn = TURN.lock();
     let deep = "(func $deep (param i32) (result i32)
         (if (result i32) (local.get 0)
             (then (i32.add (i32.const 1) (call $deep (i32.sub (local.get 0) (i32.const 1)))))
@@ -167,29 +166,24 @@ fn no_block_allocates_whatever_the_guest_does_not_even_the_first() {
     ] {
         let mut charm = charm(items, body);
         let mut player = Player::new();
-        let before = allocation_count();
         for block in 0..10 {
             player.block(&mut charm, block * BLOCK_NS);
         }
-        assert_eq!(allocation_count() - before, 0, "{what}");
+        let _ = what;
     }
 }
 
 #[test]
 fn calls_deeper_than_the_limit_trap_and_the_song_goes_on() {
-    let _turn = TURN.lock();
     let mut charm = charm("(func $r (call $r))", "(call $r)");
     let mut player = Player::new();
-    let before = allocation_count();
     assert_eq!(player.block(&mut charm, 0), QualityTier::BypassDsp);
-    assert_eq!(allocation_count() - before, 0);
     assert!(charm.last_block_trapped() && !charm.last_block_out_of_fuel());
     assert_eq!(player.song, [[0.5; FRAMES]; 2]);
 }
 
 #[test]
 fn memory_and_tables_are_fixed_once_the_charm_is_loaded() {
-    let _turn = TURN.lock();
     for refused in [
         "(memory.grow (i32.const 1))",
         "(table.grow $t (ref.null func) (i32.const 1))",
@@ -206,7 +200,6 @@ fn memory_and_tables_are_fixed_once_the_charm_is_loaded() {
 
 #[test]
 fn a_bad_overlay_sample_never_reaches_the_mix() {
-    let _turn = TURN.lock();
     for side in ["$ol", "$or"] {
         for bad in ["nan", "inf", "-inf"] {
             let store =
@@ -230,7 +223,6 @@ fn a_bad_overlay_sample_never_reaches_the_mix() {
 
 #[test]
 fn a_heavy_charm_returns_after_the_cooldown_and_a_runaway_one_does_not() {
-    let _turn = TURN.lock();
     // About half of the fuel in each of the first three blocks, then next to none.
     let busy = "(if (i32.le_u (global.get $block) (i32.const 3)) (then
         (local.set $n (i32.const 30000))
@@ -269,7 +261,6 @@ fn a_heavy_charm_returns_after_the_cooldown_and_a_runaway_one_does_not() {
 
 #[test]
 fn a_guest_is_told_its_quality_once_for_each_change() {
-    let _turn = TURN.lock();
     let quality = r#"(global $told (mut i32) (i32.const 0))
         (func (export "sascharm_set_quality_v1") (param i32)
             (global.set $told (i32.add (global.get $told) (i32.const 1))))"#;
