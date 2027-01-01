@@ -1,6 +1,6 @@
 # Notes for agents and contributors
 
-The extension SDK: a processor ABI, an instrument ABI with a graph node for it, and panel permission checks.
+The extension SDK: a processor ABI, an instrument ABI with a graph node for it, panel permission checks, and Rune Charms (effects for interactive music) with a WebAssembly sandbox that runs them.
 
 Read [README.md](README.md) first: it says what exists today and what is planned. Do not use or document a planned API.
 
