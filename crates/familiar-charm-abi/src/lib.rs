@@ -596,10 +596,17 @@ impl CharmLoadShedder {
 
     /// Enables or bypasses charm processing (`Original Mix` toggle).
     ///
-    /// Re-enabling after a manual bypass resets accumulated fault strikes.
+    /// Re-enabling after a manual bypass resets accumulated fault strikes and gives a charm that
+    /// was bypassed for a fault a fresh start at [`QualityTier::Full`].
     pub fn set_enabled(&mut self, enabled: bool) {
         if enabled && !self.enabled {
             self.reset_strikes();
+            if self.tier == QualityTier::BypassDsp {
+                self.tier = QualityTier::Full;
+                self.shed_reason = None;
+                self.ewma_cpu_pct = 0;
+                self.clean_full_since_ns = 0;
+            }
         }
         self.enabled = enabled;
     }
@@ -668,9 +675,13 @@ impl CharmLoadShedder {
         } else if block_cpu_pct > u16::from(MAX_CHARM_CPU_BUDGET_PCT) {
             let next = self.tier.demote_one();
             if next != self.tier {
-                self.tier = next;
-                self.shed_reason = Some(ShedReason::CpuBudget);
-                self.last_tier_change_ns = now_ns;
+                if next == QualityTier::BypassDsp {
+                    self.record_hard_bypass(ShedReason::CpuBudget, now_ns);
+                } else {
+                    self.tier = next;
+                    self.shed_reason = Some(ShedReason::CpuBudget);
+                    self.last_tier_change_ns = now_ns;
+                }
             }
         } else if block_cpu_pct <= 20 {
             if self.tier != QualityTier::Full
@@ -695,6 +706,29 @@ impl CharmLoadShedder {
             QualityTier::ShedOverlays | QualityTier::BypassDsp
         ) {
             self.protected_blocks = self.protected_blocks.saturating_add(1);
+        }
+        self.tier
+    }
+
+    /// Records a block that stayed dry because the charm is bypassed, and returns the tier for the next one.
+    ///
+    /// A charm that was shed for load or heat comes back one tier after the cooldown. One that ran out of fuel,
+    /// trapped or made a non-finite sample would do it again: it stays bypassed until
+    /// [`CharmLoadShedder::set_enabled`] switches it off and on.
+    pub fn observe_bypassed_block(&mut self, now_ns: u64) -> QualityTier {
+        if self.tier != QualityTier::BypassDsp {
+            return self.tier;
+        }
+        self.protected_blocks = self.protected_blocks.saturating_add(1);
+        self.ewma_cpu_pct = (u32::from(self.ewma_cpu_pct) * 7 / 8) as u16;
+        let for_load = matches!(
+            self.shed_reason,
+            Some(ShedReason::CpuBudget | ShedReason::Thermal)
+        );
+        if for_load && now_ns.saturating_sub(self.last_tier_change_ns) >= self.promotion_cooldown_ns
+        {
+            self.tier = self.tier.promote_one();
+            self.last_tier_change_ns = now_ns;
         }
         self.tier
     }
@@ -1044,5 +1078,41 @@ mod tests {
             QualityTier::Full
         );
         assert_eq!(shedder.promotion_cooldown_ns(), 10_000_000_000);
+    }
+
+    #[test]
+    fn a_charm_shed_for_load_comes_back_after_the_cooldown_and_a_faulty_one_when_switched_on_again()
+    {
+        const SECOND: u64 = 1_000_000_000;
+        let mut shedder = CharmLoadShedder::new_enabled();
+        for block in 0..3 {
+            shedder.observe_block(60, false, false, SECOND + block);
+        }
+        assert_eq!(shedder.snapshot().quality_tier, QualityTier::BypassDsp);
+        let protected = shedder.snapshot().protected_blocks;
+        assert_eq!(
+            shedder.observe_bypassed_block(10 * SECOND),
+            QualityTier::BypassDsp
+        );
+        assert_eq!(
+            shedder.observe_bypassed_block(11 * SECOND + 2),
+            QualityTier::ShedOverlays
+        );
+        assert_eq!(shedder.snapshot().protected_blocks, protected + 2);
+
+        for (out_of_fuel, trapped) in [(true, false), (false, true)] {
+            shedder.observe_block(5, out_of_fuel, trapped, 20 * SECOND);
+            assert_eq!(
+                shedder.observe_bypassed_block(1000 * SECOND),
+                QualityTier::BypassDsp
+            );
+            // "On" while it is on is no new chance.
+            shedder.set_enabled(true);
+            assert_eq!(shedder.snapshot().quality_tier, QualityTier::BypassDsp);
+            shedder.set_enabled(false);
+            shedder.set_enabled(true);
+            assert_eq!(shedder.snapshot().quality_tier, QualityTier::Full);
+            assert_eq!(shedder.snapshot().shed_reason, None);
+        }
     }
 }

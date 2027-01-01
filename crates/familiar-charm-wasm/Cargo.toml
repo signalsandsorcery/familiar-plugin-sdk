@@ -13,4 +13,5 @@ familiar-charm-abi = { path = "../familiar-charm-abi" }
 wasmi = { version = "2.0.6", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }
 
 [dev-dependencies]
+runecraft-rt = "0.4.1"
 wat = "1"
