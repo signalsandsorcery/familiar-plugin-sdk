@@ -6,8 +6,9 @@
 //!    `env.*`, clocks, network, filesystem) is rejected before instantiation.
 //! 2. **Constitutional Artist Pact enforcement:** The `.sascharm` header descriptor is validated
 //!    against the active work's [`CharmPactPolicy`] via [`check_charm_against_pact`] at load time.
-//! 3. **Bounded linear memory:** Guest `memory.grow` is capped via `wasmi::StoreLimits` (default
-//!    `16` Wasm pages = `1 MiB` including the host's 2-page audio I/O arena).
+//! 3. **Bounded linear memory:** A guest's memory is capped via `wasmi::StoreLimits` (default
+//!    `16` Wasm pages = `1 MiB` including the host's 2-page audio I/O arena). It is fixed once the charm is
+//!    loaded: `memory.grow` and `table.grow` answer `-1` from then on, because growing allocates.
 //! 4. **Deterministic instruction-fuel metering & dry-audio rollback:** Every block execution runs
 //!    under a strict `wasmi` instruction-fuel cap. If a third-party charm hits an infinite loop,
 //!    runs out of fuel, or traps mid-block, [`WasmCharmSandbox`] rolls `song_left` and
@@ -28,8 +29,8 @@ use familiar_charm_abi::{
     RuneCharmProcessor, SascharmDescriptor, check_charm_against_pact,
 };
 use wasmi::{
-    Config, Engine, Error as WasmiError, Instance, Linker, Memory, Module, Store, StoreLimits,
-    StoreLimitsBuilder, TrapCode, TypedFunc,
+    CompilationMode, Config, Engine, Error as WasmiError, Instance, Linker, Memory, Module, Store,
+    StoreLimits, StoreLimitsBuilder, TrapCode, TypedFunc,
 };
 
 /// Size of one WebAssembly linear-memory page in bytes (`64 KiB`).
@@ -57,6 +58,24 @@ pub struct CharmBlockBuffers<'a> {
 }
 /// Default maximum total Wasm linear-memory pages (`16` pages = `1 MiB`).
 pub const DEFAULT_MAX_MEMORY_PAGES: u32 = 16;
+
+/// Most entries a charm's tables may have.
+const MAX_TABLE_ELEMENTS: usize = 10_000;
+
+/// Interpreter value stack in bytes, all of it reserved at load time.
+const VALUE_STACK_BYTES: usize = 256 * 1024;
+
+/// Deepest nesting of guest calls; one more traps.
+const MAX_CALL_DEPTH: usize = 1000;
+
+/// A module whose one export, `r`, calls itself for ever: `(module (func $r (export "r") (call $r)))`.
+const DEEPEST_CALL: &[u8] = &[
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic, version
+    0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type () -> ()
+    0x03, 0x02, 0x01, 0x00, // one function of that type
+    0x07, 0x05, 0x01, 0x01, 0x72, 0x00, 0x00, // export "r"
+    0x0a, 0x06, 0x01, 0x04, 0x00, 0x10, 0x00, 0x0b, // call 0
+];
 
 /// Resource limits applied to a sandboxed `.sascharm` instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,8 +181,9 @@ struct SandboxHostState {
 
 /// Fuel-metered, memory-capped `wasmi` sandbox hosting a single `.sascharm` plugin.
 ///
-/// Pre-allocates its dry-rollback buffers at load time so [`RuneCharmProcessor::process_horizon_block`]
-/// performs **zero heap allocations** on the real-time audio thread.
+/// Compiles the whole module and makes its stacks and dry-rollback buffers at load time, and fixes the guest's
+/// memory and tables there, so [`RuneCharmProcessor::process_horizon_block`] performs **zero heap allocations**
+/// on the real-time audio thread, the first block included.
 pub struct WasmCharmSandbox {
     id: String,
     name: String,
@@ -185,6 +205,20 @@ pub struct WasmCharmSandbox {
     last_block_cpu_pct: u16,
     last_block_out_of_fuel: bool,
     last_block_trapped: bool,
+    /// The tier the guest was told last.
+    told_tier: Option<QualityTier>,
+}
+
+/// Makes the engine allocate its stacks now, at their full size, by calling as deep as a guest can.
+fn reserve_stacks(engine: &Engine) -> Result<(), WasmiError> {
+    let module = Module::new(engine, DEEPEST_CALL)?;
+    let mut store = Store::new(engine, ());
+    store.set_fuel(1_000_000)?;
+    let instance = <Linker<()>>::new(engine).instantiate_and_start(&mut store, &module)?;
+    let deepest = instance.get_typed_func::<(), ()>(&store, "r")?;
+    // It always ends in a trap: that is the full depth.
+    let _ = deepest.call(&mut store, ());
+    Ok(())
 }
 
 impl WasmCharmSandbox {
@@ -210,6 +244,12 @@ impl WasmCharmSandbox {
 
         let mut config = Config::default();
         config.consume_fuel(true);
+        // The default translates a function when it is first called, which would be in the audio callback.
+        config.compilation_mode(CompilationMode::Eager);
+        config.set_max_stack_height(VALUE_STACK_BYTES);
+        config.set_min_stack_height(VALUE_STACK_BYTES);
+        config.set_max_recursion_depth(MAX_CALL_DEPTH);
+        config.set_max_cached_stacks(1);
         let engine = Engine::new(&config);
         let module = Module::new(&engine, wasm_bytes).map_err(WasmCharmError::Wasmi)?;
 
@@ -228,6 +268,7 @@ impl WasmCharmSandbox {
             .memory_size(max_bytes)
             .memories(1)
             .tables(2)
+            .table_elements(MAX_TABLE_ELEMENTS)
             .instances(1)
             .build();
 
@@ -262,6 +303,14 @@ impl WasmCharmSandbox {
         let arena_base = usize::try_from(prev_pages)
             .map_err(|_| WasmCharmError::MemoryLimitExceeded)?
             .saturating_mul(WASM_PAGE_BYTES);
+
+        // From here on nothing of the guest's grows: growing allocates, and the guest runs in the audio callback.
+        let loaded_bytes = memory.data(&store).len();
+        store.data_mut().limits = StoreLimitsBuilder::new()
+            .memory_size(loaded_bytes)
+            .table_elements(0)
+            .build();
+        reserve_stacks(&engine).map_err(WasmCharmError::Wasmi)?;
 
         let process_fn = instance
             .get_typed_func::<(i32, i32, i32, i32, i32, i32), i64>(
@@ -300,6 +349,7 @@ impl WasmCharmSandbox {
             last_block_cpu_pct: 0,
             last_block_out_of_fuel: false,
             last_block_trapped: false,
+            told_tier: None,
         })
     }
 
@@ -347,7 +397,16 @@ impl WasmCharmSandbox {
             overlay_left,
             overlay_right,
         } = buffers;
-        if !shedder.is_enabled() || shedder.snapshot().quality_tier == QualityTier::BypassDsp {
+        if !shedder.is_enabled() {
+            return (
+                CharmOutput::default(),
+                CharmWireIntent::None,
+                CharmMaterializationEvent::None,
+            );
+        }
+        if shedder.snapshot().quality_tier == QualityTier::BypassDsp {
+            // This block stays dry; a charm that was shed for load may run again from the next.
+            shedder.observe_bypassed_block(now_ns);
             return (
                 CharmOutput::default(),
                 CharmWireIntent::None,
@@ -407,6 +466,26 @@ impl WasmCharmSandbox {
                 CharmMaterializationEvent::None,
             );
         }
+        // The overlay is added to the song later, so a bad sample in it is as loud as one in the song. Its dry
+        // signal is silence.
+        let silence = &[0.0; MAX_CHARM_BLOCK_FRAMES][..frames];
+        let finite = shedder.sanitize_and_guard_output(
+            silence,
+            silence,
+            &mut overlay_left[..frames],
+            &mut overlay_right[..frames],
+            now_ns,
+        );
+        if !finite {
+            song_left[..frames].copy_from_slice(&self.dry_backup_left[..frames]);
+            song_right[..frames].copy_from_slice(&self.dry_backup_right[..frames]);
+            self.set_quality(QualityTier::BypassDsp);
+            return (
+                CharmOutput::default(),
+                CharmWireIntent::None,
+                CharmMaterializationEvent::None,
+            );
+        }
         if new_tier == QualityTier::ShedOverlays {
             overlay_left[..frames].fill(0.0);
             overlay_right[..frames].fill(0.0);
@@ -439,6 +518,9 @@ impl RuneCharmProcessor for WasmCharmSandbox {
     }
 
     fn set_quality(&mut self, tier: QualityTier) {
+        if self.told_tier.replace(tier) == Some(tier) {
+            return;
+        }
         if let Some(func) = &self.set_quality_fn {
             let _ = self.store.set_fuel(10_000);
             let _ = func.call(&mut self.store, i32::from(tier as u8));
