@@ -54,6 +54,13 @@ For both, these parts are planned:
 - **[`familiar-leyline-instrument`](crates/familiar-leyline-instrument/src/lib.rs):** `WasmInstrumentNode`, any
   `WebInstrument` as a [Leyline](https://github.com/signalsandsorcery/leyline-audio-graph) node. A new preset
   number under the same node id builds the new instance on the control thread and crossfades to it.
+- **[`familiar-charm-abi`](crates/familiar-charm-abi/src/lib.rs):** `#![no_std]` zero-allocation runtime contract
+  for interactive music Rune Charms (`RuneCharmProcessor`, artist constitutional `CharmPactPolicy`, 4-stage
+  `CharmLoadShedder` with 10-second hysteresis and `-0.3 dBTP` limiting, built-in `PocketDubCharm` &
+  `DeepWorkFocusCharm`, and deterministic `.sascharm` wire codecs).
+- **[`familiar-charm-wasm`](crates/familiar-charm-wasm/src/lib.rs):** fuel-metered, memory-capped, zero-import
+  `wasmi` sandbox host (`WasmCharmSandbox`) for third-party `.sascharm` plugins, rolling back to untouched dry
+  audio and engaging Stage-4 bypass if a guest module traps or exhausts instruction fuel.
 
 There is no TypeScript package yet. The panel API is planned.
 

@@ -1,0 +1,16 @@
+[package]
+name = "familiar-charm-wasm"
+description = "Fuel-metered, memory-capped, zero-import wasmi sandbox host for third-party .sascharm plugins."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+familiar-charm-abi = { path = "../familiar-charm-abi" }
+wasmi = { version = "2.0.6", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }
+
+[dev-dependencies]
+wat = "1"
